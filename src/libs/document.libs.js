@@ -523,6 +523,34 @@ const isGatewayFailure = (result) => {
            respDesc.includes('connection refused');
 };
 
+/**
+ * El PRO guardó el comprobante pero SUNAT no respondió o se cortó la conexión: lo deja en '01' (Registrado)
+ * con la marca "Por regularizar" y responde success: true. No está aceptado, así que debe seguir pendiente ('Y').
+ * Se basa en campos estables del PRO (state_type_id, regularize_shipping, response.code), no en el texto del error.
+ */
+const isPendingOnSunat = (result) => {
+    if (!result) return false;
+    if (String(result.data?.state_type_id ?? '') !== '01') return false;
+    if (result.data?.regularize_shipping === true || result.data?.regularize_shipping === 1) return true;
+    if (result.response?.code === 'error') return true;
+    const desc = String(result.response?.description || '').trim().toLowerCase();
+    const regMsg = String(result.data?.message_regularize_shipping || '').trim().toLowerCase();
+    return desc.startsWith('por regularizar') || regMsg.startsWith('por regularizar');
+};
+
+/**
+ * Indica si el documento tenía intención de anularse (estado 'S' o memoria original_intention = 'S').
+ */
+const hadAnulationIntent = (docu) => {
+    if (docu?.states === 'S' || docu?.original_intention === 'S') return true;
+    if (!docu?.response_send) return false;
+    try {
+        return parseJsonStrict(docu.response_send)?.original_intention === 'S';
+    } catch (e) {
+        return false;
+    }
+};
+
 const recoverExistingDocumentFromPro = async (company, docu, cachedApiDocs = null) => {
     try {
         if (!company?.url || !company?.token) return null;
@@ -772,10 +800,13 @@ const sendDoc = async (company, docu) => {
             });
         }
     } else {
-        const isGatewayErr = isGatewayFailure(result);
+        const isGatewayErr = isGatewayFailure(result) || isPendingOnSunat(result);
 
         if (isGatewayErr) {
-            result.state = 'Y'; // Guardado en PRO mas falló envío a SUNAT por Bad Gateway / Timeout
+            result.state = 'Y'; // Guardado en PRO mas falló envío a SUNAT (Bad Gateway / Timeout / "Por regularizar")
+            if (hadAnulationIntent(docu)) {
+                result.original_intention = 'S'; // Conservar la anulación para el reintento
+            }
         } else if (docu.states == 'S') { // Cuando aun no fue declarado pero se debe anular.
             result.state = 'P'; // Pendiente de anulación
         } else {
@@ -1121,10 +1152,13 @@ const sendAllDocsPerCompany = async (company, docus, options = {}) => {
                 } catch(e) {}
             }
 
-            const isGatewayErr = isGatewayFailure(result);
+            const isGatewayErr = isGatewayFailure(result) || isPendingOnSunat(result);
 
             if (isGatewayErr) {
-                result.state = 'Y'; // Guardado en PRO mas falló envío a SUNAT por Bad Gateway / Timeout
+                result.state = 'Y'; // Guardado en PRO mas falló envío a SUNAT (Bad Gateway / Timeout / "Por regularizar")
+                if (isIntendedForAnulation) {
+                    result.original_intention = 'S'; // Conservar la anulación para el reintento
+                }
             } else if (isIntendedForAnulation) {
                 result.state = 'P';
                 result.original_intention = null; // Limpiar la memoria una vez que tuvo éxito
@@ -1651,5 +1685,6 @@ module.exports = {
     consultAllAnulateDocsAllCompanies,
     verifyErrorDocsAllCompanies,
     isGatewayFailure,
+    isPendingOnSunat,
     recoverExistingDocumentFromPro,
 };
