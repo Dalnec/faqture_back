@@ -1,13 +1,14 @@
 const pool = require('../db')
 
 const CRON_AUTH_FAILURE_THRESHOLD = parseInt(process.env.CRON_AUTH_FAILURE_THRESHOLD) || 3;
+const CERT_EXPIRED_REASON = 'Certificado digital vencido';
 
 const selectApiCompanyById = async (id) => {
     try {
         if (!id) { return false; }
 
         const company = await pool.query(
-            `SELECT url, token, tenant, autosend, token_series, external_api,
+            `SELECT id_company, url, token, tenant, autosend, token_series, external_api,
                     company_number, company, state, address, cron_enabled, cron_failure_count, cron_disable_reason
              FROM public.company WHERE state=true AND id_company = $1`,
             [id]
@@ -131,6 +132,29 @@ const resetCronAuthFailure = async (id_company) => {
 };
 
 /**
+ * Desactiva el cron de una empresa cuyo certificado digital está vencido (SUNAT rechazó
+ * el primer comprobante del lote por ese motivo). La reactivación es manual: alguien debe
+ * renovar el certificado en el PRO y volver a activar cron_enabled.
+ * No interrumpe el flujo si falla. Retorna true si se desactivó.
+ */
+const disableCronForCertificate = async (id_company) => {
+    try {
+        const result = await pool.query(
+            `UPDATE public.company
+             SET cron_enabled = false,
+                 cron_disable_reason = $2,
+                 modified = NOW()
+             WHERE id_company = $1`,
+            [id_company, CERT_EXPIRED_REASON]
+        );
+        return result.rowCount > 0;
+    } catch (error) {
+        console.error(`[disableCronForCertificate] Error desactivando cron de empresa ${id_company}:`, error.message);
+        return false;
+    }
+};
+
+/**
  * Evalúa todas las empresas para determinar si su fecha de pago ha expirado.
  * Desactiva autosend y cron_enabled para las empresas morosas.
  */
@@ -165,6 +189,8 @@ module.exports = {
     getCompanyByTenant,
     incrementCronAuthFailure,
     resetCronAuthFailure,
+    disableCronForCertificate,
     verifyCompanyPayments,
     CRON_AUTH_FAILURE_THRESHOLD,
+    CERT_EXPIRED_REASON,
 };

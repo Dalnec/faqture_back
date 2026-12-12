@@ -2,7 +2,7 @@ const pool = require('../db')
 const { ApiClient } = require('../libs/api.libs');
 const { adaptGuiaTransportista } = require('../models/apiSunat/adaptGuiaTransportista');
 const { ApiSunat } = require('./apiApiSunat.libs');
-const { selectAllApiCompany, incrementCronAuthFailure, resetCronAuthFailure } = require('./company.libs');
+const { selectAllApiCompany, incrementCronAuthFailure, resetCronAuthFailure, disableCronForCertificate, CERT_EXPIRED_REASON } = require('./company.libs');
 const { update_doc_api } = require('./connection');
 const { notifyError } = require('./logger');
 const { validateVoucherOnSunat, formatDateForSunat, translateSunatStatus, SUNAT_STATUS_LABELS } = require('./sunatValidation.libs');
@@ -1015,6 +1015,89 @@ const isAuthError = (result) => {
     return authPatterns.some(p => msg.toLowerCase().includes(p.toLowerCase()));
 };
 
+// Códigos SUNAT asociados al certificado de firma (mismos que usa report.libs.js).
+// Solo cuentan si el texto de la respuesta también menciona el certificado.
+const CERTIFICATE_ERROR_CODES = ['2325', '1038', '1039'];
+const CERTIFICATE_EXPIRED_PATTERN = /(vencid|expirad|caducad|revocad|no (esta )?vigente)/;
+
+const normalizeText = (value) => String(value ?? '')
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase();
+
+const responseMessageToText = (message) => {
+    if (!message) return '';
+    if (typeof message === 'string') return message;
+    if (typeof message === 'object') {
+        return Object.values(message).map(m => (Array.isArray(m) ? m.join(', ') : String(m))).join('; ');
+    }
+    return String(message);
+};
+
+/**
+ * Detecta si la respuesta del PRO/SUNAT indica que el certificado digital de la empresa
+ * está vencido (o revocado / no vigente). Revisa tanto respuestas exitosas con estado
+ * 'Rechazado' como respuestas con success=false.
+ */
+const isCertificateExpiredError = (result) => {
+    if (!result) return false;
+    const code = String(result.response?.code ?? result.data?.response?.code ?? '').trim();
+    const text = normalizeText([
+        result.response?.description,
+        result.data?.response?.description,
+        result.data?.state_type_description === 'Rechazado' ? result.data?.message : null,
+        responseMessageToText(result.message),
+    ].filter(Boolean).join(' | '));
+
+    if (!text.includes('certificado')) return false;
+    return CERTIFICATE_EXPIRED_PATTERN.test(text) || CERTIFICATE_ERROR_CODES.includes(code);
+};
+
+/**
+ * El primer comprobante del lote fue rechazado por certificado vencido: se desactiva el cron
+ * de la empresa y se avisa por los canales configurados (Telegram/Discord + WhatsApp de alertas).
+ * Nunca lanza excepciones (regla de crons masivos).
+ */
+const abortCompanyForExpiredCertificate = async (company, docu, result, pendingCount) => {
+    const code = result.response?.code ?? result.data?.response?.code ?? 'N/A';
+    const description = result.response?.description
+        ?? result.data?.response?.description
+        ?? (responseMessageToText(result.message) || 'Sin descripción');
+
+    console.warn(`[CRON] ${company.tenant}: primer comprobante ${getDocumentLabel(docu)} rechazado por certificado vencido (${code}). Se omiten ${pendingCount} comprobantes y se desactiva el cron.`);
+
+    const disabled = await disableCronForCertificate(company.id_company);
+
+    notifyError({
+        type:     'Certificado vencido - envío de empresa abortado',
+        error:    new Error(`[${code}] ${description}`),
+        tenant:   company.tenant,
+        ruc:      company.company_number,
+        document: getDocumentLabel(docu),
+        payload:  getDocumentPayload(docu, result),
+    });
+
+    try {
+        // Se carga en tiempo de llamada para no crear dependencias circulares al inicio.
+        const { enqueueTextAlert } = require('./rejected_notifier.libs');
+        const lines = [
+            `🔐 AVISO: CERTIFICADO DIGITAL VENCIDO`,
+            ``,
+            `🏢 Empresa: ${company.company || company.tenant}  (RUC: ${company.company_number || 'N/A'})`,
+            `📄 Comprobante rechazado: ${getDocumentLabel(docu)}`,
+            `📨 Respuesta SUNAT: [${code}] ${String(description).slice(0, 400)}`,
+            `⏸️ Comprobantes no enviados en este lote: ${pendingCount}`,
+            ``,
+            disabled
+                ? `🔧 Cron desactivado (${CERT_EXPIRED_REASON}). Renovar el certificado en el PRO y reactivar la empresa.`
+                : `🔧 Renovar el certificado en el PRO. (No se pudo desactivar el cron automáticamente)`,
+        ];
+        enqueueTextAlert({ key: `cert-expired-${company.tenant}-${new Date().toISOString().slice(0, 10)}`, text: lines.join('\n') });
+    } catch (waErr) {
+        console.warn(`[CRON] ${company.tenant}: no se pudo encolar la alerta de certificado vencido:`, waErr.message);
+    }
+};
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const sendAllDocsPerCompany = async (company, docus, options = {}) => {
@@ -1025,6 +1108,7 @@ const sendAllDocsPerCompany = async (company, docus, options = {}) => {
     let num_rechazados = 0;
     let api;
     const isCronSource = options.source === 'cron';
+    let sentAny = false;
 
     for (let i = 0; i < docus.length; i++) {
         const docu = docus[i];
@@ -1065,6 +1149,10 @@ const sendAllDocsPerCompany = async (company, docus, options = {}) => {
             await sleep(2500);
             result = await api.sendDocument(sanitizeGuiaFormat(docu));
         }
+
+        // Solo el primer comprobante realmente enviado decide si se corta el lote por certificado vencido
+        const isFirstSend = !sentAny;
+        sentAny = true;
 
         if (!result.success) {
             // Detectar fallo de autenticación → abortar empresa y registrar fallo
@@ -1181,6 +1269,12 @@ const sendAllDocsPerCompany = async (company, docus, options = {}) => {
             if (result.state === 'E') {
                 num_aceptados += 1;
             }
+        }
+
+        // Primer comprobante rechazado por certificado vencido: no tiene sentido enviar el resto
+        if (isFirstSend && isCertificateExpiredError(result)) {
+            await abortCompanyForExpiredCertificate(company, docu, result, docus.length - i - 1);
+            return { num_aceptados, num_error, num_rechazados };
         }
     }
 
