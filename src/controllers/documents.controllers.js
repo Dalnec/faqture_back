@@ -23,13 +23,69 @@ const {
 const { notifyError } = require('../libs/logger');
 const nanoid = customAlphabet('1234567890abcdef', 20)
 
-const fs = require('fs');
-const path = require('path');
 const axios = require('axios');
 const { promisify } = require('util');
 const { pipeline } = require('stream');
 
 const streamPipeline = promisify(pipeline);
+
+/**
+ * Marca la respuesta cuando el cliente cierra la conexión antes de recibirla completa
+ * (canceló, cerró la pestaña o su timeout venció mientras se enviaba el comprobante al PRO).
+ */
+const trackClientAbort = (res) => {
+    const state = { aborted: false };
+    res.on('close', () => {
+        if (!res.writableFinished) state.aborted = true;
+    });
+    return state;
+};
+
+/**
+ * Descarga un archivo del PRO (XML/CDR) y lo transmite directo al cliente, sin archivo temporal en disco.
+ * Si el cliente ya se fue, no descarga nada; si se va a mitad, corta la descarga al PRO.
+ * Los abortos del cliente se registran como aviso, no como error.
+ */
+const streamRemoteFile = async (res, clientState, { url, downloadName, contentType, label }) => {
+    if (clientState.aborted || res.destroyed) {
+        console.warn(`[${label}] Cliente desconectado antes de la descarga: ${downloadName}`);
+        return;
+    }
+
+    let response;
+    try {
+        response = await axios({ method: 'get', url, responseType: 'stream', timeout: 30000 });
+        if (!response?.data) throw new Error('Respuesta vacía del PRO');
+    } catch (error) {
+        console.error(`[${label}] Error al descargar ${downloadName} desde el PRO: ${error.message}`);
+        if (!res.headersSent && !res.destroyed) {
+            return res.status(500).json({ success: false, message: `Error al descargar archivo: ${error.message}` });
+        }
+        return;
+    }
+
+    if (clientState.aborted || res.destroyed) {
+        response.data.destroy();
+        console.warn(`[${label}] Cliente desconectado antes de la descarga: ${downloadName}`);
+        return;
+    }
+
+    res.setHeader('Content-Type', contentType);
+    res.attachment(downloadName);
+
+    try {
+        await streamPipeline(response.data, res);
+    } catch (error) {
+        if (clientState.aborted || error.code === 'ERR_STREAM_PREMATURE_CLOSE' || error.code === 'ECONNABORTED') {
+            console.warn(`[${label}] Descarga cancelada por el cliente: ${downloadName}`);
+        } else {
+            console.error(`[${label}] Error al transmitir ${downloadName}: ${error.message}`);
+        }
+        if (!res.headersSent && !res.destroyed) {
+            res.status(500).json({ success: false, message: 'Error al descargar el archivo.' });
+        }
+    }
+};
 
 
 const getDocuments = async (req, res, next) => {
@@ -625,6 +681,7 @@ const getXML = async (req, res, next) => {
 
 
 const getXMLByTenant = async (req, res, next) => {
+    const clientState = trackClientAbort(res);
     try {
         const tenant = req.params.tenant;
         const { serie, number } = req.query;
@@ -773,70 +830,11 @@ const getXMLByTenant = async (req, res, next) => {
             });
         }
 
-        // Descargar archivo XML
-        const localFilePath = path.join(__dirname, `../../uploads/${filename}.xml`);
-        console.log('Ruta local del archivo:', localFilePath);
-        console.log('Descargando XML desde:', xml);
-
-        let response;
-        try {
-            response = await axios({
-                method: 'get',
-                url: xml,
-                responseType: 'stream',
-                timeout: 30000
-            });
-
-            // console.log('Respuesta de axios recibida');
-            // console.log('Status:', response?.status);
-            // console.log('Headers:', response?.headers);
-
-            if (!response || !response.data) {
-                throw new Error('Respuesta inválida del servidor XML');
-            }
-
-        } catch (axiosError) {
-            console.error('Error en axios al descargar XML:', axiosError.message);
-            console.error('Stack:', axiosError.stack);
-
-            return res.status(500).json({
-                success: false,
-                message: `Error al descargar XML: ${axiosError.message}`
-            });
-        }
-
-        // Escribir archivo localmente
-        const writer = fs.createWriteStream(localFilePath);
-        response.data.pipe(writer);
-
-        writer.on('finish', () => {
-            console.log('Archivo escrito exitosamente');
-
-            res.download(localFilePath, `${filename}.xml`, function (err) {
-                if (err) {
-                    console.error('Error al enviar archivo al cliente:', err);
-                } else {
-                    console.log('Archivo descargado exitosamente por el cliente');
-                }
-
-                // Eliminar archivo temporal
-                try {
-                    fs.unlinkSync(localFilePath);
-                    console.log('Archivo temporal eliminado');
-                } catch (unlinkError) {
-                    console.error('Error al eliminar archivo temporal:', unlinkError);
-                }
-            });
-        });
-
-        writer.on('error', (err) => {
-            console.error('Error escribiendo el archivo:', err);
-            console.error('Stack:', err.stack);
-
-            return res.status(500).json({
-                success: false,
-                message: `Error al escribir archivo: ${err.message}`
-            });
+        return await streamRemoteFile(res, clientState, {
+            url: xml,
+            downloadName: `${filename}.xml`,
+            contentType: 'application/xml',
+            label: `getXMLByTenant ${tenant}`,
         });
 
     } catch (error) {
@@ -844,6 +842,7 @@ const getXMLByTenant = async (req, res, next) => {
         console.error('Mensaje:', error.message);
         console.error('Stack:', error.stack);
 
+        if (res.headersSent || res.destroyed) return;
         return res.status(500).json({
             success: false,
             message: `Error al procesar solicitud: ${error.message}`
@@ -852,6 +851,7 @@ const getXMLByTenant = async (req, res, next) => {
 };
 
 const getCDRByTenant = async (req, res, next) => {
+    const clientState = trackClientAbort(res);
     try {
         const tenant = req.params.tenant;
         const { serie, number } = req.query;
@@ -1000,66 +1000,11 @@ const getCDRByTenant = async (req, res, next) => {
             });
         }
 
-        // Descargar archivo CDR
-        const localFilePath = path.join(__dirname, `../../uploads/${filename}.zip`);
-        console.log('Ruta local del archivo:', localFilePath);
-        console.log('Descargando CDR desde:', cdr);
-
-        let response;
-        try {
-            response = await axios({
-                method: 'get',
-                url: cdr,
-                responseType: 'stream',
-                timeout: 30000
-            });
-
-            if (!response || !response.data) {
-                throw new Error('Respuesta inválida del servidor CDR');
-            }
-
-        } catch (axiosError) {
-            console.error('Error en axios al descargar CDR:', axiosError.message);
-            console.error('Stack:', axiosError.stack);
-
-            return res.status(500).json({
-                success: false,
-                message: `Error al descargar CDR: ${axiosError.message}`
-            });
-        }
-
-        // Escribir archivo localmente
-        const writer = fs.createWriteStream(localFilePath);
-        response.data.pipe(writer);
-
-        writer.on('finish', () => {
-            console.log('Archivo escrito exitosamente');
-
-            res.download(localFilePath, `${filename}.zip`, function (err) {
-                if (err) {
-                    console.error('Error al enviar archivo al cliente:', err);
-                } else {
-                    console.log('Archivo descargado exitosamente por el cliente');
-                }
-
-                // Eliminar archivo temporal
-                try {
-                    fs.unlinkSync(localFilePath);
-                    console.log('Archivo temporal eliminado');
-                } catch (unlinkError) {
-                    console.error('Error al eliminar archivo temporal:', unlinkError);
-                }
-            });
-        });
-
-        writer.on('error', (err) => {
-            console.error('Error escribiendo el archivo:', err);
-            console.error('Stack:', err.stack);
-
-            return res.status(500).json({
-                success: false,
-                message: `Error al escribir archivo: ${err.message}`
-            });
+        return await streamRemoteFile(res, clientState, {
+            url: cdr,
+            downloadName: `${filename}.zip`,
+            contentType: 'application/zip',
+            label: `getCDRByTenant ${tenant}`,
         });
 
     } catch (error) {
@@ -1067,6 +1012,7 @@ const getCDRByTenant = async (req, res, next) => {
         console.error('Mensaje:', error.message);
         console.error('Stack:', error.stack);
 
+        if (res.headersSent || res.destroyed) return;
         return res.status(500).json({
             success: false,
             message: `Error al procesar solicitud: ${error.message}`
@@ -1075,6 +1021,7 @@ const getCDRByTenant = async (req, res, next) => {
 };
 
 const getXMLByTenant2 = async (req, res) => {
+    const clientState = trackClientAbort(res);
     const { tenant, external_id } = req.params;
 
     if (!external_id) {
@@ -1116,26 +1063,16 @@ const getXMLByTenant2 = async (req, res) => {
             return res.status(500).json({ success: false, message: 'No se pudo obtener el archivo XML.' });
         }
 
-        const localFilePath = path.join(__dirname, `../../uploads/${filename}.xml`);
-
-        const response = await axios.get(xmlUrl, { responseType: 'stream' });
-
-        await streamPipeline(response.data, fs.createWriteStream(localFilePath));
-
-        res.download(localFilePath, `${filename}.xml`, (err) => {
-            fs.unlink(localFilePath, () => { }); // Limpieza del archivo sin bloquear la respuesta
-
-            if (err) {
-                console.error('Error al enviar el archivo:', err);
-                if (!res.headersSent) {
-                    return res.status(500).json({ success: false, message: 'Error al descargar el archivo.' });
-                }
-            }
+        return await streamRemoteFile(res, clientState, {
+            url: xmlUrl,
+            downloadName: `${filename}.xml`,
+            contentType: 'application/xml',
+            label: `getXMLByTenant2 ${tenant}`,
         });
 
     } catch (error) {
-        console.error('Error en getXMLByTenant:', error);
-        if (!res.headersSent) {
+        console.error('Error en getXMLByTenant2:', error);
+        if (!res.headersSent && !res.destroyed) {
             return res.status(500).json({ success: false, message: 'Error interno del servidor.' });
         }
     }
