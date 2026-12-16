@@ -127,10 +127,11 @@ async function getAuditReportData({ tenant = null, concurrency = 20 } = {}) {
                     }
 
                     const lastDoc = lastDocRes.rows[0];
-                    const docDate = lastDoc.date ? new Date(lastDoc.date) : null;
+                    const lastCreated = lastDoc.created ? new Date(lastDoc.created) : null;
 
-                    // Si no tiene emisiones en los últimos 8 días, no tiene comprobantes salvables en la ventana operativa
-                    if (!docDate || docDate < cutoffDate) {
+                    // Si no recibió comprobantes en los últimos 8 días, no tiene nada que reportar en la ventana operativa.
+                    // Se mira la llegada (`created`) y no la emisión: hay sistemas que envían comprobantes con fechas anteriores.
+                    if (!lastCreated || lastCreated < cutoffDate) {
                         return {
                             tenant: t,
                             company: c.company || t,
@@ -165,8 +166,7 @@ async function getAuditReportData({ tenant = null, concurrency = 20 } = {}) {
                     // 2. Solo para empresas activas recientemente, consultar incidencias en la ventana operativa
                     const countsRes = await pool.query(`
                         SELECT 
-                            -- 1. Rechazados (requieren atencion <= 3 dias)
-                            count(*) FILTER (WHERE states = 'R' AND date >= CURRENT_DATE - INTERVAL '3 days' AND (verified IS NULL OR verified = false)) as rej_salv,
+                            -- 1. Los rechazados se cuentan aparte, por fecha de llegada (ver rejectedRes)
                             -- 2. Pendientes de declarar (fechas anteriores <= 3 dias o errores de envio)
                             count(*) FILTER (
                                 WHERE (
@@ -200,8 +200,18 @@ async function getAuditReportData({ tenant = null, concurrency = 20 } = {}) {
                         WHERE date >= CURRENT_DATE - INTERVAL '8 days'
                     `);
 
+                    // Todos los rechazados sin revisar recibidos en los últimos 8 días, sin importar su fecha de emisión
+                    // (usa el índice parcial idx_document_states_rejected)
+                    const rejectedRes = await pool.query(`
+                        SELECT count(*) AS rej_salv
+                        FROM ${t}.document
+                        WHERE states = 'R'
+                          AND created >= CURRENT_DATE - INTERVAL '8 days'
+                          AND (verified IS NULL OR verified = false)
+                    `);
+
                     const rowCounts = countsRes.rows[0] || {};
-                    const rejSalv = parseInt(rowCounts.rej_salv || 0, 10);
+                    const rejSalv = parseInt(rejectedRes.rows[0]?.rej_salv || 0, 10);
                     const pendSalv = parseInt(rowCounts.pend_salv || 0, 10);
                     const consultSalv = parseInt(rowCounts.consult_salv || 0, 10);
                     const guiasSalv = parseInt(rowCounts.guias_salv || 0, 10);
@@ -223,7 +233,7 @@ async function getAuditReportData({ tenant = null, concurrency = 20 } = {}) {
                                    response_send->'response'->>'description' as description
                             FROM ${t}.document 
                             WHERE states = 'R' 
-                              AND date >= CURRENT_DATE - INTERVAL '3 days'
+                              AND created >= CURRENT_DATE - INTERVAL '8 days'
                               AND (
                                 response_send::text ILIKE '%certificado%'
                                 OR response_send::text ILIKE '%2325%'

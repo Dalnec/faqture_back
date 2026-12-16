@@ -4,10 +4,11 @@ const { setNewValues, setFiltersOR, setFiltersDocs } = require('../libs/function
 const { sendDoc, get_correlative_number, select_document_by_serie_number, verifyingExternalIds,
     getAllRejectedDocsAllCompanies, get_docs_month_filter, select_document_by_external_id,
     getDocGuiaTransportista, checkDispatchStatusTicket, sendDispatch, processDispatchStateN,
-    processDispatchStateY, processDispatchStateE, update_document_state,
+    processDispatchStateY, processDispatchStateE, update_document_state, isAlreadyRejected,
     sendAllDocsAllCompanies } = require('../libs/document.libs');
 const { selectApiCompanyById, getCompanyByNumber, getCompanyByTenant } = require('../libs/company.libs');
 const { ApiClient } = require('../libs/api.libs');
+const { getCreationDate } = require('../libs/creationDate.libs');
 const { listReportDocuments } = require('../libs/connection');
 const { parseJsonStrict, parseJsonField } = require('../libs/json.libs');
 const { ApiZenda } = require('../libs/apiZenda.libs');
@@ -121,7 +122,7 @@ const getDocumentByFilters = async (req, res, next) => {
         delete filters.page
         delete filters.itemsPerPage
         filters = setFiltersDocs(filters)
-        const response = await pool.query(`SELECT id_document, TO_CHAR(date::DATE, 'yyyy-mm-dd') AS date, TO_CHAR(date, 'HH24:MI:SS') AS time, cod_sale, type, serie, numero,
+        const response = await pool.query(`SELECT id_document, TO_CHAR(date::DATE, 'yyyy-mm-dd') AS date, TO_CHAR(date, 'HH24:MI:SS') AS time, created, cod_sale, type, serie, numero,
         customer_number, customer, amount, states, json_format, response_send, response_anulate, id_company, external_id FROM ${tenant}.document ${filters} ORDER BY id_document DESC
         LIMIT ${itemsPerPage} OFFSET ${(page - 1) * itemsPerPage}`);
 
@@ -130,7 +131,8 @@ const getDocumentByFilters = async (req, res, next) => {
         res.json({
             page: page,
             count: total,
-            data: response.rows
+            // Cuándo se hizo en el sistema emisor; null si no lo informa (`created` es la llegada a Faqture)
+            data: response.rows.map((row) => ({ ...row, fecha_de_creacion: getCreationDate(row.json_format) }))
         });
     } catch (error) {
         res.json({ error: error.message })
@@ -563,6 +565,7 @@ const updateDocument = async (req, res, next) => {
 
         values.push(id);
         const query = `UPDATE ${tenant}.document SET ${updates.join(', ')} WHERE id_document = $${paramIdx} RETURNING *`;
+        const wasRejected = req.body.states === 'R' && await isAlreadyRejected(id, tenant);
         const response = await pool.query(query, values);
 
         if (!response.rowCount) {
@@ -572,7 +575,7 @@ const updateDocument = async (req, res, next) => {
         if (req.body.states === 'R') {
             try {
                 const { enqueueRejectedDocument } = require('../libs/rejected_notifier.libs');
-                enqueueRejectedDocument({ tenant, id_document: id, doc: response.rows[0] });
+                enqueueRejectedDocument({ tenant, id_document: id, doc: response.rows[0], wasRejected });
             } catch (notifyErr) {
                 console.warn('[updateDocument] Error al encolar notificación de rechazado:', notifyErr.message);
             }

@@ -2,6 +2,7 @@ const pool = require('../db')
 const { ApiClient } = require('../libs/api.libs');
 const { adaptGuiaTransportista } = require('../models/apiSunat/adaptGuiaTransportista');
 const { ApiSunat } = require('./apiApiSunat.libs');
+const { getCreationDate } = require('./creationDate.libs');
 const { selectAllApiCompany, incrementCronAuthFailure, resetCronAuthFailure, disableCronForCertificate, CERT_EXPIRED_REASON } = require('./company.libs');
 const { update_doc_api } = require('./connection');
 const { notifyError } = require('./logger');
@@ -195,6 +196,20 @@ const get_docs_month_filter = async (tenant, filters) => {
  */
 const verifiedClauseForState = (state) => (state === 'R' ? ", verified = CASE WHEN states = 'R' THEN verified ELSE false END" : '');
 
+/**
+ * Indica si el documento YA estaba en 'R' antes de guardar. Distingue un rechazo nuevo (se avisa por WhatsApp, sin
+ * importar su fecha de emisión) de un rechazado antiguo que se vuelve a procesar (verifyingExternalIds).
+ */
+const isAlreadyRejected = async (id, tenant) => {
+    if (!id || !tenant || !/^[a-zA-Z0-9_]+$/.test(tenant)) return false;
+    try {
+        const { rows } = await pool.query(`SELECT states FROM ${tenant}.document WHERE id_document = $1`, [id]);
+        return rows[0]?.states === 'R';
+    } catch (error) {
+        return false; // Ante la duda se avisa; nunca debe impedir que se guarde el estado
+    }
+};
+
 const update_document = async (id, tenant, data) => {
     try {
         if (!id || !tenant || !/^[a-zA-Z0-9_]+$/.test(tenant)) { return false; }
@@ -212,13 +227,14 @@ const update_document = async (id, tenant, data) => {
             params = [data.state, datos, now, id];
         }
 
+        const wasRejected = data.state === 'R' && await isAlreadyRejected(id, tenant);
         const r = await pool.query(query, params);
         if (!r.rowCount) { return false; }
 
         if (data.state === 'R') {
             try {
                 const { enqueueRejectedDocument } = require('./rejected_notifier.libs');
-                enqueueRejectedDocument({ tenant, id_document: id });
+                enqueueRejectedDocument({ tenant, id_document: id, wasRejected });
             } catch (notifyErr) {
                 console.warn('[update_document] Error al encolar notificación de rechazado:', notifyErr.message);
             }
@@ -235,6 +251,7 @@ const update_document_state = async (id, tenant, data) => {
     try {
         if (!id) { return false; }
         const now = new Date()
+        const wasRejected = data.state === 'R' && await isAlreadyRejected(data.id, tenant);
         const r = await pool.query(
             `UPDATE ${tenant}.document SET states=$1, modified=$2 WHERE id_document=$3
             RETURNING id_document, cod_sale, serie, numero, json_format, response_send, response_anulate, states, type, external_id `,
@@ -245,7 +262,7 @@ const update_document_state = async (id, tenant, data) => {
         if (data.state === 'R') {
             try {
                 const { enqueueRejectedDocument } = require('./rejected_notifier.libs');
-                enqueueRejectedDocument({ tenant, id_document: id || data.id, doc: r.rows[0] });
+                enqueueRejectedDocument({ tenant, id_document: id || data.id, doc: r.rows[0], wasRejected });
             } catch (notifyErr) {
                 console.warn('[update_document_state] Error al encolar notificación de rechazado:', notifyErr.message);
             }
@@ -278,13 +295,14 @@ const update_returning_document = async (id, tenant, data) => {
             params = [data.state, datos, now, id];
         }
 
+        const wasRejected = data.state === 'R' && await isAlreadyRejected(id, tenant);
         const r = await pool.query(query, params);
         if (!r.rowCount) { return false; }
 
         if (data.state === 'R') {
             try {
                 const { enqueueRejectedDocument } = require('./rejected_notifier.libs');
-                enqueueRejectedDocument({ tenant, id_document: id, doc: r.rows[0] });
+                enqueueRejectedDocument({ tenant, id_document: id, doc: r.rows[0], wasRejected });
             } catch (notifyErr) {
                 console.warn('[update_returning_document] Error al encolar notificación de rechazado:', notifyErr.message);
             }
@@ -1535,6 +1553,7 @@ const getAllRejectedDocsAllCompanies = async () => {
                     SELECT id_document, 
                            TO_CHAR(date::DATE, 'yyyy-mm-dd') AS date, 
                            TO_CHAR(date, 'HH24:MI:SS') AS time, 
+                           created,
                            cod_sale, type, serie, numero, 
                            customer_number, customer, amount, states, verified,
                            json_format, response_send, response_anulate, 
@@ -1572,6 +1591,8 @@ const getAllRejectedDocsAllCompanies = async () => {
                 });
             }
             const { _tenant, ...cleanDoc } = doc;
+            // Cuándo se hizo en el sistema emisor; null si ese sistema no lo informa (`created` es la llegada a Faqture)
+            cleanDoc.fecha_de_creacion = getCreationDate(cleanDoc.json_format);
             companyMap.get(tenant).rows.push(cleanDoc);
         }
 
@@ -1753,6 +1774,7 @@ module.exports = {
     update_document,
     update_document_anulate,
     update_document_state,
+    isAlreadyRejected,
     formatAnulate,
     formatAnulatePerCompany,
     sendAllDocsPerCompany,
