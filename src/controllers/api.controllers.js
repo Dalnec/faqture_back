@@ -8,6 +8,7 @@ const { getSettingApiRuc } = require('../libs/settings.lib');
 const { ApiRUC } = require('../libs/apiClient.lib');
 const { formatDateForSunat, formatDateISO, translateSystemStatus, getEnvironmentLabel, validateVoucherOnSunat, SUNAT_STATUS_LABELS, translateSunatStatus } = require('../libs/sunatValidation.libs');
 const { getCompanyByTenant } = require('../libs/company.libs');
+const { enqueueRejectedDocument } = require('../libs/rejected_notifier.libs');
 
 const sendDocument = async (req, res, next) => {
     const company = await selectApiCompanyById(req.body.id_company)
@@ -2112,6 +2113,10 @@ const createCreditNotesForExpired = async (req, res, next) => {
                     await client.query('COMMIT');
 
                     const isRejected = finalNcState === 'R';
+                    // Se inserta ya rechazada, sin pasar por update_document: hay que avisarla aquí, con la transacción confirmada.
+                    if (isRejected && insert.rowCount > 0) {
+                        enqueueRejectedDocument({ tenant, id_document: insert.rows[0].id_document });
+                    }
                     let resultMessage;
                     if (shouldAnnul) {
                         const ncDesc = finalNcState === 'E' ? 'aceptada' : 'registrada en el PRO (pendiente de SUNAT)';

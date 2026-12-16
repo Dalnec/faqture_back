@@ -5,6 +5,7 @@
 const https = require('https');
 const axios = require('axios');
 const { notifyError } = require('./logger');
+const { withoutCreationDate } = require('./creationDate.libs');
 
 class ApiClient {
     constructor(url, token) {
@@ -24,7 +25,8 @@ class ApiClient {
 
     async sendDocument(data) {
         try {
-            const response = await axios({ ...this.config, data });
+            // `fecha_de_creacion` es un dato interno de Faqture: el PRO no debe recibirlo
+            const response = await axios({ ...this.config, data: withoutCreationDate(data) });
             const res = response?.data ?? null;
             // only delete if shape matches
             if (res && res.data && typeof res.data === 'object') {
