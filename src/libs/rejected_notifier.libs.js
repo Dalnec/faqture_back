@@ -95,6 +95,32 @@ const REJECTED_REPORT_SOURCE = 'Reporte del Faqture 1';
 const REJECTED_LOOKBACK_DAYS = 8;
 
 /**
+ * Marca en `whatsapp_notified_rejected.phones` de un rechazo que todavía no se pudo avisar. La cola vive en memoria: si el
+ * servidor se reinicia o WhatsApp falla, la Tarea 8 recoge los que sigan con esta marca, sin importar cuándo llegaron.
+ * Al enviarse la alerta se reemplaza por los celulares avisados.
+ */
+const PENDING_MARK = 'PENDIENTE';
+
+/** Deja anotado que hay que avisar este rechazo. No toca los ya avisados y nunca lanza. */
+async function markPendingNotification(tenant, id_document) {
+    if (!id_document || !tenant || !/^[a-zA-Z0-9_]+$/.test(tenant)) return;
+    try {
+        // Sin celulares configurados no se anota: al configurarlos saldrían de golpe todos los rechazos acumulados
+        const phones = await getRejectedAlertRecipientPhones();
+        if (phones.length === 0) return;
+        await pool.query(
+            `INSERT INTO public.whatsapp_notified_rejected AS w (tenant, id_document, phones)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (tenant, id_document) DO UPDATE SET phones = EXCLUDED.phones
+             WHERE w.phones = 'OMITIDO_VENCIDO'`,
+            [tenant, id_document, PENDING_MARK]
+        );
+    } catch (e) {
+        console.error('[markPendingNotification] Error:', e.message);
+    }
+}
+
+/**
  * Formatea la fecha de emisión. `document.date` guarda la hora de Lima sin zona horaria, por lo que el Date que entrega
  * `pg` solo es correcto en sus componentes locales: con el servidor en UTC, formatPeruDate le restaría 5 horas.
  * (`created` sí es un instante real y se formatea directo con formatPeruDate.)
@@ -141,7 +167,7 @@ const formatRejectedAlert = formatRejectedVoucherAlert;
  * Consulta de alta eficiencia (Regla 13) para obtener comprobantes rechazados ('states = R')
  * recibidos en los últimos REJECTED_LOOKBACK_DAYS días que aún NO hayan sido notificados (ausentes en
  * public.whatsapp_notified_rejected), sin importar su fecha de emisión. Incluye los que la versión anterior
- * descartó por antigüedad ('OMITIDO_VENCIDO').
+ * descartó por antigüedad ('OMITIDO_VENCIDO') y los que quedaron por avisar (PENDING_MARK), estos sin límite de días.
  */
 async function getUnnotifiedRejectedDocuments({ concurrency = 25 } = {}) {
     const companiesRes = await pool.query(
@@ -152,6 +178,13 @@ async function getUnnotifiedRejectedDocuments({ concurrency = 25 } = {}) {
     cutoffDate.setDate(cutoffDate.getDate() - REJECTED_LOOKBACK_DAYS);
 
     const pendingNotifications = [];
+
+    // Empresas con avisos por enviar: se revisan aunque no hayan recibido comprobantes recientes
+    const pendingRes = await pool.query(
+        'SELECT DISTINCT tenant FROM public.whatsapp_notified_rejected WHERE phones = $1',
+        [PENDING_MARK]
+    );
+    const tenantsWithPending = new Set(pendingRes.rows.map((r) => r.tenant));
 
     for (let i = 0; i < companies.length; i += concurrency) {
         const batch = companies.slice(i, i + concurrency);
@@ -165,9 +198,9 @@ async function getUnnotifiedRejectedDocuments({ concurrency = 25 } = {}) {
                     );
                     if (lastDocRes.rows.length === 0) return;
                     const lastCreated = lastDocRes.rows[0].created ? new Date(lastDocRes.rows[0].created) : null;
-                    if (!lastCreated || lastCreated < cutoffDate) return;
+                    if (!tenantsWithPending.has(t) && (!lastCreated || lastCreated < cutoffDate)) return;
 
-                    // 2. Extraer rechazados no notificados en la ventana reciente
+                    // 2. Extraer rechazados no notificados en la ventana reciente y los que quedaron por avisar
                     const query = `
                         SELECT d.id_document, d.date, d.created, d.type, d.serie, d.numero, 
                                d.customer_number, d.customer, d.amount, d.response_send, d.json_format,
@@ -177,11 +210,13 @@ async function getUnnotifiedRejectedDocuments({ concurrency = 25 } = {}) {
                                ON w.tenant = $1 AND w.id_document = d.id_document
                               AND w.phones IS DISTINCT FROM 'OMITIDO_VENCIDO'
                         WHERE d.states = 'R'
-                          AND d.created >= CURRENT_DATE - $2::int
-                          AND w.id_document IS NULL
+                          AND (
+                                w.phones = $3
+                                OR (w.id_document IS NULL AND d.created >= CURRENT_DATE - $2::int)
+                          )
                         ORDER BY d.id_document ASC
                     `;
-                    const rejRes = await pool.query(query, [t, REJECTED_LOOKBACK_DAYS]);
+                    const rejRes = await pool.query(query, [t, REJECTED_LOOKBACK_DAYS, PENDING_MARK]);
                     for (const doc of rejRes.rows) {
                         pendingNotifications.push({
                             tenant: t,
@@ -221,8 +256,9 @@ class RejectedNotificationQueue {
         try {
             const check = await pool.query(
                 `SELECT 1 FROM public.whatsapp_notified_rejected
-                 WHERE tenant = $1 AND id_document = $2 AND phones IS DISTINCT FROM 'OMITIDO_VENCIDO'`,
-                [tenant, id_document]
+                 WHERE tenant = $1 AND id_document = $2
+                   AND phones IS DISTINCT FROM 'OMITIDO_VENCIDO' AND phones IS DISTINCT FROM $3`,
+                [tenant, id_document, PENDING_MARK]
             );
             if (check.rows.length > 0) {
                 return; // Ya fue notificado previamente
@@ -420,7 +456,8 @@ class RejectedNotificationQueue {
             await pool.query(
                 `INSERT INTO public.whatsapp_notified_rejected (tenant, id_document, type, serie, numero, phones)
                  VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (tenant, id_document) DO UPDATE SET notified_at = NOW(), phones = EXCLUDED.phones`,
+                 ON CONFLICT (tenant, id_document) DO UPDATE SET notified_at = NOW(), phones = EXCLUDED.phones,
+                    type = EXCLUDED.type, serie = EXCLUDED.serie, numero = EXCLUDED.numero`,
                 [
                     item.tenant,
                     docData.id_document,
@@ -449,15 +486,17 @@ const rejectedQueue = new RejectedNotificationQueue();
  * Notificación en tiempo real cuando un comprobante cambia a estado 'R'.
  * Se ejecuta en segundo plano sin retrasar la respuesta HTTP del cliente.
  * `wasRejected`: el documento ya estaba en 'R' (ej. el botón Verificar vuelve a guardar rechazados antiguos); no es un
- * rechazo nuevo y no se avisa. Si fuera reciente y su aviso no salió, lo recoge el barredor de la Tarea 8.
+ * rechazo nuevo y no se avisa. Si su aviso no llegó a salir, lo recoge el barredor de la Tarea 8 (PENDING_MARK).
  */
 function enqueueRejectedDocument({ tenant, id_document, doc = null, company = null, company_number = null, wasRejected = false }) {
     // Todo cambio a 'R' pasa por aquí: si era una NC, el comprobante que se marcó A al registrarla vuelve a su estado anterior.
     revertOriginalsOfRejectedCreditNotes(tenant);
     if (wasRejected) return;
-    rejectedQueue.enqueue({ tenant, id_document, doc, company, company_number }).catch((err) => {
-        console.error('[enqueueRejectedDocument] Error:', err.message);
-    });
+    markPendingNotification(tenant, id_document)
+        .then(() => rejectedQueue.enqueue({ tenant, id_document, doc, company, company_number }))
+        .catch((err) => {
+            console.error('[enqueueRejectedDocument] Error:', err.message);
+        });
 }
 
 /**

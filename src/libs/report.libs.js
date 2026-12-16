@@ -167,20 +167,22 @@ async function getAuditReportData({ tenant = null, concurrency = 20 } = {}) {
                     const countsRes = await pool.query(`
                         SELECT 
                             -- 1. Los rechazados se cuentan aparte, por fecha de llegada (ver rejectedRes)
-                            -- 2. Pendientes de declarar (fechas anteriores <= 3 dias o errores de envio)
+                            -- 2. Pendientes de declarar llegados en los ultimos 8 dias, sin importar su fecha de emision:
+                            --    errores de envio, guias sin enviar y los demas sin enviar que no son del dia
                             count(*) FILTER (
-                                WHERE (
-                                    (date < CURRENT_DATE AND date >= CURRENT_DATE - INTERVAL '3 days' AND states IN ('N', 'X', 'M', 'S'))
-                                    OR (date >= CURRENT_DATE AND states IN ('X', 'M'))
-                                    OR (type IN ('09', '31') AND states IN ('N', 'X') AND date >= CURRENT_DATE - INTERVAL '3 days')
+                                WHERE created >= CURRENT_DATE - INTERVAL '8 days'
+                                AND (
+                                    states IN ('X', 'M')
+                                    OR (states IN ('N', 'S') AND date < CURRENT_DATE)
+                                    OR (type IN ('09', '31') AND states = 'N')
                                 )
                                 AND (verified IS NULL OR verified = false)
                             ) as pend_salv,
-                            -- 3. Pendientes de consultar (boletas en Y, guias en Y, o anulaciones en P/C)
+                            -- 3. Pendientes de consultar: en Y por fecha de llegada; las anulaciones (P/C) siguen por fecha
+                            --    de emision, porque de ella depende el plazo de baja (7 dias)
                             count(*) FILTER (
                                 WHERE (
-                                    (states = 'Y' AND date >= CURRENT_DATE - INTERVAL '3 days')
-                                    OR (type IN ('09', '31') AND states = 'Y' AND date >= CURRENT_DATE - INTERVAL '3 days')
+                                    (states = 'Y' AND created >= CURRENT_DATE - INTERVAL '8 days')
                                     OR (states IN ('P', 'C') AND date >= CURRENT_DATE - INTERVAL '7 days')
                                 )
                                 AND (verified IS NULL OR verified = false)
@@ -198,6 +200,7 @@ async function getAuditReportData({ tenant = null, concurrency = 20 } = {}) {
                             count(*) FILTER (WHERE states IN ('P', 'C')) as pending_anular
                         FROM ${t}.document
                         WHERE date >= CURRENT_DATE - INTERVAL '8 days'
+                           OR created >= CURRENT_DATE - INTERVAL '8 days'
                     `);
 
                     // Todos los rechazados sin revisar recibidos en los últimos 8 días, sin importar su fecha de emisión
