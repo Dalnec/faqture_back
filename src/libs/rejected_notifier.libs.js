@@ -2,6 +2,7 @@ const pool = require('../db');
 const { sendZendyMessage } = require('./zendy.lib');
 const { sendMessage, getTextMessageInput } = require('./whatsapp.lib');
 const { formatPeruDate } = require('./report.libs');
+const { getCreationDate } = require('./creationDate.libs');
 const { revertOriginalsOfRejectedCreditNotes } = require('./creditNotes.libs');
 
 /**
@@ -87,13 +88,61 @@ function extractRejectionReason(responseSend, { withCode = true } = {}) {
 const REJECTED_REPORT_SOURCE = 'Reporte del Faqture 1';
 
 /**
+ * Días hacia atrás que revisa el barredor (Tarea 8), contados desde que el comprobante LLEGÓ a Faqture (`created`),
+ * no desde su fecha de emisión: hay sistemas que envían comprobantes con fechas anteriores y también deben avisarse.
+ * Solo acota el barrido para no avisar de golpe los rechazos históricos; el aviso al momento del rechazo no tiene límite.
+ */
+const REJECTED_LOOKBACK_DAYS = 8;
+
+/**
+ * Marca en `whatsapp_notified_rejected.phones` de un rechazo que todavía no se pudo avisar. La cola vive en memoria: si el
+ * servidor se reinicia o WhatsApp falla, la Tarea 8 recoge los que sigan con esta marca, sin importar cuándo llegaron.
+ * Al enviarse la alerta se reemplaza por los celulares avisados.
+ */
+const PENDING_MARK = 'PENDIENTE';
+
+/** Deja anotado que hay que avisar este rechazo. No toca los ya avisados y nunca lanza. */
+async function markPendingNotification(tenant, id_document) {
+    if (!id_document || !tenant || !/^[a-zA-Z0-9_]+$/.test(tenant)) return;
+    try {
+        // Sin celulares configurados no se anota: al configurarlos saldrían de golpe todos los rechazos acumulados
+        const phones = await getRejectedAlertRecipientPhones();
+        if (phones.length === 0) return;
+        await pool.query(
+            `INSERT INTO public.whatsapp_notified_rejected AS w (tenant, id_document, phones)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (tenant, id_document) DO UPDATE SET phones = EXCLUDED.phones
+             WHERE w.phones = 'OMITIDO_VENCIDO'`,
+            [tenant, id_document, PENDING_MARK]
+        );
+    } catch (e) {
+        console.error('[markPendingNotification] Error:', e.message);
+    }
+}
+
+/**
+ * Formatea la fecha de emisión. `document.date` guarda la hora de Lima sin zona horaria, por lo que el Date que entrega
+ * `pg` solo es correcto en sus componentes locales: con el servidor en UTC, formatPeruDate le restaría 5 horas.
+ * (`created` sí es un instante real y se formatea directo con formatPeruDate.)
+ */
+function formatIssueDate(value) {
+    const d = value ? new Date(value) : null;
+    if (!d || isNaN(d.getTime())) return formatPeruDate(value);
+    // Perú es UTC-5 todo el año
+    return formatPeruDate(new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours() + 5, d.getMinutes())));
+}
+
+/**
  * Formatea el texto de la alerta individual de comprobante rechazado para WhatsApp.
- * Formato: Identificador del sistema, Empresa, Comprobante, Fecha de emisión, Cliente, Total y, al final, el motivo de rechazo de SUNAT.
+ * Formato: Identificador del sistema, Empresa, Comprobante, Fecha de emisión, Fecha de creación (la informa el sistema emisor), Llegada a Faqture, Cliente, Total y, al final, el motivo de rechazo de SUNAT.
  */
 function formatRejectedVoucherAlert({ tenant, company, company_number, doc }) {
     const typeName = getDocumentTypeName(doc?.type);
     const voucherNum = `${doc?.serie || ''}-${String(doc?.numero || '').padStart(8, '0')}`;
-    const dateStr = formatPeruDate(doc?.date);
+    const dateStr = formatIssueDate(doc?.date);
+    const creationDate = getCreationDate(doc?.json_format);
+    const creationStr = creationDate ? formatPeruDate(creationDate) : 'No informada';
+    const arrivalStr = formatPeruDate(doc?.created);
     const amountStr = Number(doc?.amount || 0).toLocaleString('es-PE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const clientStr = [doc?.customer_number, doc?.customer].filter(Boolean).join(' - ') || 'No especificado';
 
@@ -103,6 +152,8 @@ function formatRejectedVoucherAlert({ tenant, company, company_number, doc }) {
         `🏢 Empresa:  ${company || tenant}  (RUC: ${company_number || 'N/A'})\n` +
         `📄 Comprobante: ${typeName} ${voucherNum}\n` +
         `📅 Fecha de emisión: ${dateStr}\n` +
+        `🛠️ Fecha de creación: ${creationStr}\n` +
+        `📥 Llegada a Faqture: ${arrivalStr}\n` +
         `👤 Cliente: ${clientStr}\n` +
         `💰 Total: S/ ${amountStr}\n\n` +
         `${extractRejectionReason(doc?.response_send, { withCode: false })}`
@@ -114,7 +165,9 @@ const formatRejectedAlert = formatRejectedVoucherAlert;
 
 /**
  * Consulta de alta eficiencia (Regla 13) para obtener comprobantes rechazados ('states = R')
- * de los últimos 3 días que aún NO hayan sido notificados (ausentes en public.whatsapp_notified_rejected).
+ * recibidos en los últimos REJECTED_LOOKBACK_DAYS días que aún NO hayan sido notificados (ausentes en
+ * public.whatsapp_notified_rejected), sin importar su fecha de emisión. Incluye los que la versión anterior
+ * descartó por antigüedad ('OMITIDO_VENCIDO') y los que quedaron por avisar (PENDING_MARK), estos sin límite de días.
  */
 async function getUnnotifiedRejectedDocuments({ concurrency = 25 } = {}) {
     const companiesRes = await pool.query(
@@ -122,9 +175,16 @@ async function getUnnotifiedRejectedDocuments({ concurrency = 25 } = {}) {
     );
     const companies = companiesRes.rows.filter((c) => c.tenant && /^[a-zA-Z0-9_]+$/.test(c.tenant));
     const cutoffDate = new Date();
-    cutoffDate.setDate(cutoffDate.getDate() - 3);
+    cutoffDate.setDate(cutoffDate.getDate() - REJECTED_LOOKBACK_DAYS);
 
     const pendingNotifications = [];
+
+    // Empresas con avisos por enviar: se revisan aunque no hayan recibido comprobantes recientes
+    const pendingRes = await pool.query(
+        'SELECT DISTINCT tenant FROM public.whatsapp_notified_rejected WHERE phones = $1',
+        [PENDING_MARK]
+    );
+    const tenantsWithPending = new Set(pendingRes.rows.map((r) => r.tenant));
 
     for (let i = 0; i < companies.length; i += concurrency) {
         const batch = companies.slice(i, i + concurrency);
@@ -134,26 +194,29 @@ async function getUnnotifiedRejectedDocuments({ concurrency = 25 } = {}) {
                 try {
                     // 1. Verificación instantánea por índice primario (<0.5ms)
                     const lastDocRes = await pool.query(
-                        `SELECT date FROM ${t}.document ORDER BY id_document DESC LIMIT 1`
+                        `SELECT created FROM ${t}.document ORDER BY id_document DESC LIMIT 1`
                     );
                     if (lastDocRes.rows.length === 0) return;
-                    const docDate = lastDocRes.rows[0].date ? new Date(lastDocRes.rows[0].date) : null;
-                    if (!docDate || docDate < cutoffDate) return;
+                    const lastCreated = lastDocRes.rows[0].created ? new Date(lastDocRes.rows[0].created) : null;
+                    if (!tenantsWithPending.has(t) && (!lastCreated || lastCreated < cutoffDate)) return;
 
-                    // 2. Extraer rechazados no notificados en la ventana reciente
+                    // 2. Extraer rechazados no notificados en la ventana reciente y los que quedaron por avisar
                     const query = `
-                        SELECT d.id_document, d.date, d.type, d.serie, d.numero, 
-                               d.customer_number, d.customer, d.amount, d.response_send,
+                        SELECT d.id_document, d.date, d.created, d.type, d.serie, d.numero, 
+                               d.customer_number, d.customer, d.amount, d.response_send, d.json_format,
                                d.states
                         FROM ${t}.document d
                         LEFT JOIN public.whatsapp_notified_rejected w 
                                ON w.tenant = $1 AND w.id_document = d.id_document
+                              AND w.phones IS DISTINCT FROM 'OMITIDO_VENCIDO'
                         WHERE d.states = 'R'
-                          AND d.date >= CURRENT_DATE - INTERVAL '3 days'
-                          AND w.id_document IS NULL
+                          AND (
+                                w.phones = $3
+                                OR (w.id_document IS NULL AND d.created >= CURRENT_DATE - $2::int)
+                          )
                         ORDER BY d.id_document ASC
                     `;
-                    const rejRes = await pool.query(query, [t]);
+                    const rejRes = await pool.query(query, [t, REJECTED_LOOKBACK_DAYS, PENDING_MARK]);
                     for (const doc of rejRes.rows) {
                         pendingNotifications.push({
                             tenant: t,
@@ -170,37 +233,6 @@ async function getUnnotifiedRejectedDocuments({ concurrency = 25 } = {}) {
     }
 
     return pendingNotifications;
-}
-
-/**
- * Evalúa si la fecha de emisión del comprobante supera la ventana operativa (máximo 3 días calendario).
- * Alineado estrictamente con report.libs.js (rej_salv vs rej_expired) y getUnnotifiedRejectedDocuments.
- */
-function isVoucherExpired(dateValue, maxDays = 3) {
-    if (!dateValue) return false;
-    try {
-        let dateStr = '';
-        if (dateValue instanceof Date) {
-            const y = dateValue.getFullYear();
-            const m = String(dateValue.getMonth() + 1).padStart(2, '0');
-            const d = String(dateValue.getDate()).padStart(2, '0');
-            dateStr = `${y}-${m}-${d}`;
-        } else if (typeof dateValue === 'string') {
-            dateStr = dateValue.trim().slice(0, 10);
-        } else {
-            return false;
-        }
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
-
-        const now = new Date();
-        const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() - maxDays);
-        const [y, m, d] = dateStr.split('-').map(Number);
-        const docDay = new Date(y, m - 1, d);
-
-        return docDay < cutoff;
-    } catch (_) {
-        return false;
-    }
 }
 
 // ============================================================================
@@ -223,8 +255,10 @@ class RejectedNotificationQueue {
         // 1. Verificar idempotencia en BD antes de encolar
         try {
             const check = await pool.query(
-                'SELECT 1 FROM public.whatsapp_notified_rejected WHERE tenant = $1 AND id_document = $2',
-                [tenant, id_document]
+                `SELECT 1 FROM public.whatsapp_notified_rejected
+                 WHERE tenant = $1 AND id_document = $2
+                   AND phones IS DISTINCT FROM 'OMITIDO_VENCIDO' AND phones IS DISTINCT FROM $3`,
+                [tenant, id_document, PENDING_MARK]
             );
             if (check.rows.length > 0) {
                 return; // Ya fue notificado previamente
@@ -238,12 +272,6 @@ class RejectedNotificationQueue {
             (item) => item.tenant === tenant && item.id_document === id_document
         );
         if (alreadyInQueue) return;
-
-        // 3. Filtrar comprobantes vencidos (> 3 días) si la fecha viene en doc
-        if (doc && doc.date && isVoucherExpired(doc.date, 3)) {
-            console.log(`[RejectedQueue] Omitido comprobante ${tenant} (ID: ${id_document}) por fecha vencida (> 3 días, emisión: ${doc.date}). No es salvable.`);
-            return;
-        }
 
         this.queue.push({ tenant, id_document, doc, company, company_number });
         console.log(`[RejectedQueue] Encolado comprobante rechazado para ${tenant} (ID: ${id_document}). Total en cola: ${this.queue.length}`);
@@ -341,10 +369,10 @@ class RejectedNotificationQueue {
         let companyName = item.company;
         let companyRuc = item.company_number;
 
-        if (!docData || !docData.date || !docData.amount || !docData.customer) {
+        if (!docData || !docData.date || !docData.created || !docData.amount || !docData.customer || !docData.json_format) {
             try {
                 const docRes = await pool.query(`
-                    SELECT id_document, date, type, serie, numero, customer_number, customer, amount, states, response_send
+                    SELECT id_document, date, created, type, serie, numero, customer_number, customer, amount, states, response_send, json_format
                     FROM ${item.tenant}.document
                     WHERE id_document = $1
                 `, [item.id_document]);
@@ -353,22 +381,6 @@ class RejectedNotificationQueue {
             } catch (e) {
                 return;
             }
-        }
-
-        // VALIDACIÓN DE FECHA: Solo notificar comprobantes salvables (<= 3 días de emisión)
-        // Alineado con getUnnotifiedRejectedDocuments y report.libs.js (rej_salv vs rej_expired)
-        if (docData && docData.date && isVoucherExpired(docData.date, 3)) {
-            console.log(`[RejectedNotifier] Omitido comprobante ${item.tenant} ${docData.serie}-${docData.numero} por fecha vencida (> 3 días, emisión: ${docData.date}). No es salvable.`);
-            try {
-                const cleanNumero = Number.isInteger(Number(docData.numero)) ? Number(docData.numero) : null;
-                await pool.query(
-                    `INSERT INTO public.whatsapp_notified_rejected (tenant, id_document, type, serie, numero, phones)
-                     VALUES ($1, $2, $3, $4, $5, 'OMITIDO_VENCIDO')
-                     ON CONFLICT (tenant, id_document) DO NOTHING`,
-                    [item.tenant, docData.id_document, docData.type || null, docData.serie || null, cleanNumero]
-                );
-            } catch (_) {}
-            return;
         }
 
         // El motivo de rechazo siempre se lee de la BD si el doc recibido no lo trae (o está desactualizado)
@@ -444,7 +456,8 @@ class RejectedNotificationQueue {
             await pool.query(
                 `INSERT INTO public.whatsapp_notified_rejected (tenant, id_document, type, serie, numero, phones)
                  VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (tenant, id_document) DO UPDATE SET notified_at = NOW(), phones = EXCLUDED.phones`,
+                 ON CONFLICT (tenant, id_document) DO UPDATE SET notified_at = NOW(), phones = EXCLUDED.phones,
+                    type = EXCLUDED.type, serie = EXCLUDED.serie, numero = EXCLUDED.numero`,
                 [
                     item.tenant,
                     docData.id_document,
@@ -472,13 +485,18 @@ const rejectedQueue = new RejectedNotificationQueue();
 /**
  * Notificación en tiempo real cuando un comprobante cambia a estado 'R'.
  * Se ejecuta en segundo plano sin retrasar la respuesta HTTP del cliente.
+ * `wasRejected`: el documento ya estaba en 'R' (ej. el botón Verificar vuelve a guardar rechazados antiguos); no es un
+ * rechazo nuevo y no se avisa. Si su aviso no llegó a salir, lo recoge el barredor de la Tarea 8 (PENDING_MARK).
  */
-function enqueueRejectedDocument({ tenant, id_document, doc = null, company = null, company_number = null }) {
+function enqueueRejectedDocument({ tenant, id_document, doc = null, company = null, company_number = null, wasRejected = false }) {
     // Todo cambio a 'R' pasa por aquí: si era una NC, el comprobante que se marcó A al registrarla vuelve a su estado anterior.
     revertOriginalsOfRejectedCreditNotes(tenant);
-    rejectedQueue.enqueue({ tenant, id_document, doc, company, company_number }).catch((err) => {
-        console.error('[enqueueRejectedDocument] Error:', err.message);
-    });
+    if (wasRejected) return;
+    markPendingNotification(tenant, id_document)
+        .then(() => rejectedQueue.enqueue({ tenant, id_document, doc, company, company_number }))
+        .catch((err) => {
+            console.error('[enqueueRejectedDocument] Error:', err.message);
+        });
 }
 
 /**
@@ -529,6 +547,6 @@ module.exports = {
     enqueueRejectedDocument,
     enqueueTextAlert,
     notifyPendingRejectedDocuments,
-    isVoucherExpired,
+    REJECTED_LOOKBACK_DAYS,
     rejectedQueue
 };
