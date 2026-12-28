@@ -216,6 +216,7 @@ const validateVoucherOnSunat = async ({ ruc, codigoComp, serie, numero, fechaEmi
 };
 
 module.exports = {
+    STATUS_MAP,
     SUNAT_STATUS_LABELS,
     translateSunatStatus,
     translateSystemStatus,

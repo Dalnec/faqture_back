@@ -6,7 +6,13 @@ const { notifyError } = require('./logger');
 require('dotenv').config()
 
 
-const create_mysql_connection = (url) => {
+/**
+ * Abre la BD del PRO de una empresa por SSH. Quien la llama DEBE cerrarla con `conn.end()` en un `finally`.
+ * @param {string} url URL del PRO
+ * @param {(ctx: object) => void} [notify] qué hacer con un fallo. Ojo: `notifyError`, además de avisar por Telegram,
+ *   desactiva el envío automático de la empresa si la BD no existe; una consulta de solo lectura no debe provocarlo.
+ */
+const create_mysql_connection = (url, notify = notifyError) => {
     let server = url.replace('https://', '');
     server = server.split(".", 2);
     let tunnelConfig = {
@@ -54,13 +60,13 @@ const create_mysql_connection = (url) => {
             break;
     default:
         const err = new Error(`URL de base de datos no reconocida: "${url}"`);
-        notifyError({ type: 'Error configuración DB', error: err });
+        notify({ type: 'Error configuración DB', error: err });
         return Promise.reject(err);
     }
 
     if (!dbServer.host) {
         const err = new Error(`Host de base de datos no configurado para: "${url}"`);
-        notifyError({ type: 'Error configuración DB', error: err });
+        notify({ type: 'Error configuración DB', error: err });
         return Promise.reject(err);
     }
 
@@ -84,7 +90,7 @@ const create_mysql_connection = (url) => {
                 (err, stream) => {
                     if (err) {
                         sshClient.end();
-                        notifyError({ type: 'Error SSH forwardOut', error: err, payload: { url } });
+                        notify({ type: 'Error SSH forwardOut', error: err, payload: { url } });
                         return reject(err);
                     }
                     const updatedDbServer = {
@@ -96,7 +102,7 @@ const create_mysql_connection = (url) => {
                         if (error) {
                             sshClient.end();
                             const tenantFromUrl = server && server[0] ? server[0] : null;
-                            notifyError({ type: 'Error conexión MySQL vía SSH', error, tenant: tenantFromUrl, payload: { url } });
+                            notify({ type: 'Error conexión MySQL vía SSH', error, tenant: tenantFromUrl, payload: { url } });
                             return reject(error);
                         }
                         // Cerrar el cliente SSH cuando la conexión MySQL termine.
@@ -130,7 +136,7 @@ const create_mysql_connection = (url) => {
         });
 
         sshClient.on('error', (err) => {
-            notifyError({ type: 'Error conexión SSH', error: err, payload: { url } });
+            notify({ type: 'Error conexión SSH', error: err, payload: { url } });
             reject(err);
         });
 
@@ -331,4 +337,4 @@ const setBoletasAcceptedInPro = async (url = '', docs = []) => {
     }
 };
 
-module.exports = { update_doc_api, checkConnection, listReportDocuments, resetTicketSingleShipment, setBoletasAcceptedInPro, getFlaggedBoletasFromPro };
+module.exports = { create_mysql_connection, update_doc_api, checkConnection, listReportDocuments, resetTicketSingleShipment, setBoletasAcceptedInPro, getFlaggedBoletasFromPro };

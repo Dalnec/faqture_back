@@ -18,7 +18,9 @@ const routerSettings = require('./routes/settings.routes');
 const routerWhatsapp = require('./routes/whatsapp.router');
 const routerFaqture = require('./routes/faqture.routes');
 const routerLogs = require('./routes/logs.routes');
+const routerReconciliation = require('./routes/reconciliation.routes');
 const { initializeTaskManager } = require('./controllers/tasks.controllers');
+const { failInterruptedRuns } = require('./libs/reconciliation');
 
 // Inicializar app
 const app = express();
@@ -74,6 +76,7 @@ app.use(routerSettings);
 app.use(routerWhatsapp);
 app.use(routerFaqture);
 app.use(routerLogs);
+app.use(routerReconciliation);
 
 // Manejo de rutas inexistentes (404)
 app.use((req, res) => {
@@ -93,5 +96,8 @@ app.listen(PORT, () => {
 
     initializeTaskManager().catch((error) => {
         console.error('Error initializing task manager:', error);
+    });
+    failInterruptedRuns().catch((error) => {
+        console.error('Error cerrando conciliaciones interrumpidas:', error.message);
     });
 });
