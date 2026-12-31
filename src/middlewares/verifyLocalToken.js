@@ -1,6 +1,23 @@
 const pool = require('../db');
 const { comparePassword } = require('../libs/auth');
 
+/**
+ * El token válido es el guardado en company.localtoken. Antes también servía cualquier bcrypt del nombre del
+ * tenant, que cualquiera puede fabricar. Con LOCAL_TOKEN_STRICT=true se rechaza; sin ella se acepta, pero queda
+ * en system_logs qué empresa lo usa, para corregirla antes de activar la variable.
+ */
+const isStrict = () => process.env.LOCAL_TOKEN_STRICT === 'true';
+const reported = new Set(); // un aviso por empresa y arranque
+
+const reportUnregistered = (tenant, req) => {
+    if (reported.has(tenant)) return;
+    reported.add(tenant);
+    pool.query('INSERT INTO public.system_logs (tenant, level, message, meta) VALUES ($1, $2, $3, $4)', [
+        tenant, 'warn', 'Usa un token local distinto del registrado: dejará de funcionar con LOCAL_TOKEN_STRICT=true',
+        { ip: req.ip, forwarded_for: req.headers['x-forwarded-for'], user_agent: req.headers['user-agent'] },
+    ]).catch((error) => console.error('No se registró el uso de un token local no registrado:', error.message));
+};
+
 const verifyLocalToken = async (req, res, next) => {
     try {
         // console.log(req.headers.authorization);
@@ -27,9 +44,12 @@ const verifyLocalToken = async (req, res, next) => {
         req.params.company = company.rows[0].id_company
         req.params.company_number = company.rows[0].company_number
 
-        const veryToken = await comparePassword(company.rows[0].tenant, token)
-        if (token !== company.rows[0].localtoken && !veryToken) {
-            return res.status(403).json({ error: 'No valid crendentials' });
+        if (!token || token !== company.rows[0].localtoken) {
+            const forgeable = !isStrict() && token && await comparePassword(company.rows[0].tenant, token)
+            if (!forgeable) {
+                return res.status(403).json({ error: 'No valid crendentials' });
+            }
+            reportUnregistered(company.rows[0].tenant, req);
         }
 
         if (!company.rows[0].state) {

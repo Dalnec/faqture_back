@@ -219,16 +219,26 @@ const getCompaniestByFilters = async (req, res, next) => {
     }
 };
 
+// Lo único que ve de su empresa quien no es administrador; localtoken lo necesita para enviar por WhatsApp.
+const USER_COMPANY_FIELDS = ['id_company', 'company_number', 'company', 'tenant', 'localtoken', 'state', 'web_url', 'source_type'];
+
 const getCompanyId = async (req, res, next) => {
     try {
         const id = parseInt(req.params.id);
+        const { rows: [user] } = await pool.query('SELECT type, id_company FROM public.user WHERE id_user = $1', [req.userId ?? null]);
+        const isAdmin = user?.type === 'ADMINISTRADOR';
+        // user.id_company es una lista de empresas: [{ id_company, company, ... }]
+        const assigned = [].concat(user?.id_company ?? []).some((item) => Number(item?.id_company ?? item) === id);
+        if (!isAdmin && !assigned) {
+            return res.status(403).json({ state: 'error', message: 'No autorizado' });
+        }
         const response = await pool.query('SELECT * FROM public.company WHERE id_company = $1', [id]);
-        res.json(response.rows);
+        res.json(isAdmin ? response.rows : response.rows.map((row) =>
+            Object.fromEntries(USER_COMPANY_FIELDS.map((field) => [field, row[field]]))));
     } catch (error) {
-        console.log(error);
-        res.json({ error });
+        console.error('Error consultando empresa:', error.message);
+        res.status(500).json({ state: 'error', message: 'No se pudo consultar la empresa' });
     }
-
 };
 
 const createCompany = async (req, res, next) => {

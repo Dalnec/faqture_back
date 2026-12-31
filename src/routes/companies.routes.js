@@ -1,5 +1,6 @@
 const { Router } = require('express');
 const { soloAdmin } = require('../middlewares/verifyAdmin');
+const { verifyToken } = require('../middlewares/verifyToken');
 const router = Router();
 
 const { getCompanyId, getCompaniestByFilters, createCompany,
@@ -33,13 +34,13 @@ const { getCompanyId, getCompaniestByFilters, createCompany,
  *                   type: string
  *                   example: "123"
  */
-router.get('/companies/:id', getCompanyId)
-router.get('/companies', getCompaniestByFilters)
+router.get('/companies/:id', verifyToken, getCompanyId)
+router.get('/companies', soloAdmin, getCompaniestByFilters)
 router.post('/companies', soloAdmin, createCompany)
 router.put('/companies/:id', soloAdmin, updateCompany)
 router.delete('/companies/:id', soloAdmin, deleteCompany)
 router.post('/companies/generateToken', generateToken)
-router.get('/companies-list', getCompaniesList)
+router.get('/companies-list', verifyToken, getCompaniesList)
 router.post('/companies-excel', soloAdmin, leerExcel)
 router.post('/companies/clear/:id', soloAdmin, clearCompanyDocs)
 router.post('/companies/disable-auto-send/all', soloAdmin, disableAutoSendCompanies)

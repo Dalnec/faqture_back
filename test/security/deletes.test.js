@@ -50,10 +50,10 @@ before(async () => {
     const { createTenantCompany } = require(path.join(SRC, 'controllers/tenant.controllers'));
     await pool.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'faqture') THEN CREATE ROLE faqture; END IF; END $$;
         CREATE TABLE public.company (id_company SERIAL PRIMARY KEY, created timestamptz, modified timestamptz, company_number VARCHAR(20), company VARCHAR(255),
-            tenant VARCHAR(150) NOT NULL UNIQUE, url VARCHAR(255), token VARCHAR(255), localtoken VARCHAR(255), autosend BOOLEAN, state BOOLEAN DEFAULT TRUE);
-        CREATE TABLE public.user (id_user SERIAL PRIMARY KEY, type VARCHAR(20));
+            tenant VARCHAR(150) NOT NULL UNIQUE, url VARCHAR(255), token VARCHAR(255), localtoken VARCHAR(255), autosend BOOLEAN, state BOOLEAN DEFAULT TRUE, web_url TEXT, source_type TEXT, external_api jsonb);
+        CREATE TABLE public.user (id_user SERIAL PRIMARY KEY, type VARCHAR(20), id_company jsonb);
         CREATE TABLE public.tasks (id_task SERIAL PRIMARY KEY, name TEXT);
-        INSERT INTO public.user (type) VALUES ('ADMINISTRADOR'), ('USUARIO');
+        INSERT INTO public.user (type, id_company) VALUES ('ADMINISTRADOR', NULL), ('CONTADOR', '[{"id_company": 2, "company": "Dos"}]');
         INSERT INTO public.tasks (name) VALUES ('envio');
         INSERT INTO public.company (company_number, company, tenant, localtoken, autosend) VALUES
             ('20123456786', 'Uno', 'uno', 'local-uno', false), ('20999999991', 'Dos', 'dos', 'local-dos', false), ('20888888881', 'Reservada', 'public', 'x', false);
@@ -129,6 +129,36 @@ test('un tenant válido sigue consultando y emitiendo con su token local', { ski
     const sent = await call('POST', '/documents/uno', { body, bearer: 'local-uno' });
     assert.equal(sent.data?.success, true, JSON.stringify(sent));
     assert.equal(await count('uno.document'), 3);
+});
+
+test('los datos de empresas exigen sesión y cada usuario ve solo las suyas, sin credenciales del PRO', { skip }, async () => {
+    await pool.query("UPDATE public.company SET token = 'secreto-pro', external_api = '{\"apisunat\": \"secreto-sunat\"}'");
+    for (const route of ['/companies/2/', '/companies', '/companies-list']) assert.equal((await call('GET', route)).status, 401, route);
+    assert.equal((await call('GET', '/companies', { token: user })).status, 403);
+    assert.equal((await call('GET', '/companies/1/', { token: user })).status, 403);
+    const own = await call('GET', '/companies/2/', { token: user });
+    assert.equal(own.data[0].localtoken, 'local-dos');
+    assert.doesNotMatch(JSON.stringify(own.data), /secreto/);
+    assert.equal((await call('GET', '/companies/2/', { token: admin })).data[0].token, 'secreto-pro');
+});
+
+test('un token fabricado con el nombre del tenant se avisa y, en modo estricto, se rechaza', { skip }, async () => {
+    const forged = await require('bcryptjs').hash('dos', 4);
+    const use = (bearer) => call('GET', '/api/documents/dos?page=1&itemsPerPage=5', { bearer });
+    const denied = 'No valid crendentials';
+    assert.notEqual((await use(forged)).data?.error, denied);
+    await new Promise((resolve) => { setTimeout(resolve, 100); });
+    const { rows } = await pool.query("DELETE FROM public.system_logs WHERE level = 'warn' RETURNING tenant, message, meta");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].tenant, 'dos');
+    assert.ok(!JSON.stringify(rows).includes(forged));
+    process.env.LOCAL_TOKEN_STRICT = 'true';
+    try {
+        assert.deepEqual([(await use(forged)).status, (await use(forged)).data.error], [403, denied]);
+        assert.equal((await use('otro')).status, 403);
+        assert.equal((await use('local-dos')).status, 200);
+    } finally { delete process.env.LOCAL_TOKEN_STRICT; }
+    assert.equal((await use('otro')).status, 403);
 });
 
 test('el administrador edita la empresa y elimina comprobantes y tareas', { skip }, async () => {
