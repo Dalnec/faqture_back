@@ -54,6 +54,9 @@ before(async () => {
         CREATE TABLE public.user (id_user SERIAL PRIMARY KEY, type VARCHAR(20), id_company jsonb);
         CREATE TABLE public.tasks (id_task SERIAL PRIMARY KEY, name TEXT);
         INSERT INTO public.user (type, id_company) VALUES ('ADMINISTRADOR', NULL), ('CONTADOR', '[{"id_company": 2, "company": "Dos"}]');
+        CREATE TABLE public.settings (id_settings SERIAL PRIMARY KEY, name TEXT, value TEXT);
+        INSERT INTO public.settings (name, value) VALUES ('envio', 'true');
+        ${fs.readFileSync(path.join(__dirname, '../../database/faqture_monitoring.sql'), 'utf8')}
         INSERT INTO public.tasks (name) VALUES ('envio');
         INSERT INTO public.company (company_number, company, tenant, localtoken, autosend) VALUES
             ('20123456786', 'Uno', 'uno', 'local-uno', false), ('20999999991', 'Dos', 'dos', 'local-dos', false), ('20888888881', 'Reservada', 'public', 'x', false);
@@ -69,7 +72,7 @@ before(async () => {
     user = jwt.sign({ id: 2, username: 'vendedor' }, process.env.JWT_SECRET);
     const express = require('express');
     const app = express().use(express.json());
-    for (const name of ['documents.routes', 'companies.routes', 'api.routes', 'tasks.routes', 'whatsapp.router', 'reconciliation.routes']) {
+    for (const name of ['documents.routes', 'companies.routes', 'api.routes', 'tasks.routes', 'whatsapp.router', 'reconciliation.routes', 'faqture.routes', 'settings.routes']) {
         app.use(require(path.join(SRC, 'routes', name)));
     }
     server = http.createServer(app);
@@ -120,7 +123,7 @@ test('un tenant con SQL se rechaza en todos los routers, con o sin sesión', { s
 });
 
 test('un tenant válido sigue consultando y emitiendo con su token local', { skip }, async () => {
-    assert.equal((await call('GET', '/documents-customers/uno')).status, 200);
+    assert.equal((await call('GET', '/documents-customers/uno', { token: admin })).status, 200);
     const body = {
         codigo_tipo_documento: '03', id_venta: '9', fecha_de_emision: '2026-12-31', hora_de_emision: '10:00:00', serie_documento: 'B001', numero_documento: 9,
         datos_del_cliente_o_receptor: { numero_documento: '1', apellidos_y_nombres_o_razon_social: 'Cliente' }, totales: { total_venta: 10 },
@@ -129,6 +132,77 @@ test('un tenant válido sigue consultando y emitiendo con su token local', { ski
     const sent = await call('POST', '/documents/uno', { body, bearer: 'local-uno' });
     assert.equal(sent.data?.success, true, JSON.stringify(sent));
     assert.equal(await count('uno.document'), 3);
+});
+
+test('toda ruta exige sesión o token, salvo las públicas conocidas', () => {
+    const PUBLIC = [
+        'post /signin', 'get /wsp/countries', 'get /api/ruc/:ruc',
+        // Enlaces de descarga que los sistemas de venta entregan al cliente final
+        'get /documents/:tenant/xml/', 'get /documents/:tenant/cdr/', 'get /api/documents/:tenant/xml/:external_id', 'get /downloads/document/xml',
+        // Las llama faqture-api desde la PC del cliente; las de backups comprueban X-Client-Key
+        'post /faqture-errors', 'get /config-updates/pending', 'put /config-updates/:id/apply', 'get /faqture-config',
+        'post /faqture-backups/subida', 'post /faqture-backups/confirmar',
+    ];
+    const open = [];
+    for (const file of fs.readdirSync(path.join(SRC, 'routes'))) {
+        for (const { route } of require(path.join(SRC, 'routes', file)).stack) {
+            if (!route || route.stack.some(({ name }) => ['verifyToken', 'verifyLocalToken', 'tokenLocalOAdmin'].includes(name))) continue;
+            open.push(`${Object.keys(route.methods)[0]} ${[].concat(route.path)[0]}`);
+        }
+    }
+    assert.deepEqual(open.sort(), PUBLIC.sort());
+});
+
+test('enviar, corregir y configurar es solo del administrador', { skip }, async () => {
+    const routes = [
+        ['POST', '/api-documents'], ['POST', '/api-documents-all'], ['POST', '/api-documents/voided'], ['POST', '/api-documents/force-send-sunat-pro'],
+        ['POST', '/api-documents/repair-bad-gateways'], ['PUT', '/documents/uno/1'], ['POST', '/documents/update/uno/json'], ['GET', '/documents/rejected'],
+        ['PUT', '/settings/1'], ['GET', '/tasks'], ['POST', '/tasks/send-all'], ['POST', '/tasks/createbk'], ['POST', '/wsp/upload'], ['POST', '/wsp/send_files'],
+        ['POST', '/api/config-updates'], ['PUT', '/api/faqture-config/pause'], ['GET', '/faqture-clients/'], ['GET', '/faqture-errors'],
+        ['POST', '/documents/uno/dispatch/status-ticket'],
+    ];
+    for (const [method, route] of routes) {
+        const body = method === 'GET' ? undefined : { client_id: 'pc-1', states: 'N', value: 'false' };
+        assert.equal((await call(method, route, { body })).status, 401, `${method} ${route} sin sesión`);
+        assert.equal((await call(method, route, { body, token: user })).status, 403, `${method} ${route} usuario normal`);
+    }
+    assert.equal(await count('public.config_updates') + await count('public.faqture_config'), 0);
+    assert.equal((await pool.query('SELECT value FROM public.settings')).rows[0].value, 'true');
+    assert.equal((await call('GET', '/settings', { token: user })).status, 200);
+    assert.equal((await call('PUT', '/documents/uno/1/', { token: admin, body: { customer: 'Nuevo' } })).data.success, true);
+});
+
+test('cada usuario consulta solo los comprobantes de sus empresas', { skip }, async () => {
+    for (const route of ['/documents-filters/T?page=1&itemsPerPage=5', '/documents-customers/T']) {
+        assert.equal((await call('GET', route.replace('/T', '/dos'))).status, 401, route);
+        assert.equal((await call('GET', route.replace('/T', '/uno'), { token: user })).status, 403, route);
+        assert.equal((await call('GET', route.replace('/T', '/dos'), { token: user })).status, 200, route);
+        assert.equal((await call('GET', route.replace('/T', '/uno'), { token: admin })).status, 200, route);
+    }
+    for (const route of ['/api/documents/report/uno', '/api/documents/reports/uno', '/api/documents/report/accountant/uno', '/api/documents/report/concar/sale/uno', '/documents/uno/1']) {
+        assert.equal((await call('GET', route)).status, 401, route);
+        assert.equal((await call('GET', route, { token: user })).status, 403, route);
+    }
+});
+
+test('faqture-api (legacy) sigue emitiendo, reportando y recibiendo credenciales', { skip }, async () => {
+    const saved = await call('POST', '/config-updates/', { token: admin, body: { client_id: 'pc-1', new_token: 'nuevo', new_url: 'https://x/documents/uno' } });
+    assert.equal(saved.status, 201);
+    assert.equal((await call('GET', '/api/config-updates/pending')).status, 400); // antes listaba los tokens de todos
+    assert.deepEqual((await call('GET', '/api/config-updates/pending?client_id=pc-2')).data.updates, []);
+    const { updates } = (await call('GET', '/api/config-updates/pending?client_id=pc-1')).data;
+    assert.equal(updates[0].new_token, 'nuevo');
+    assert.equal((await call('PUT', `/api/config-updates/${updates[0].id}/apply`)).status, 200);
+    assert.equal((await call('POST', '/api/faqture-errors', { body: { client_id: 'pc-1', error_type: 'credential' } })).status, 201);
+    assert.equal((await call('PUT', '/faqture-config/pause/', { token: admin, body: { client_id: 'pc-1' } })).status, 200);
+    assert.equal((await call('GET', '/api/faqture-config?client_id=pc-1')).data.paused, true);
+
+    // Credencial mala: 403, que el cliente trata como reintento y no como rechazo del comprobante.
+    assert.equal((await call('PUT', '/documents/uno/api/1', { bearer: 'malo' })).status, 403);
+    assert.notEqual((await call('PUT', '/documents/uno/api/999', { bearer: 'local-uno' })).status, 403);
+    // Farma consulta el ticket de sus guías con el token local.
+    const ticket = await call('POST', '/documents/uno/dispatch/status-ticket/', { bearer: 'local-uno', body: { serie: 'T001', number: 1 } });
+    assert.deepEqual([ticket.status, ticket.data.message], [404, 'Documento no encontrado']);
 });
 
 test('los datos de empresas exigen sesión y cada usuario ve solo las suyas, sin credenciales del PRO', { skip }, async () => {

@@ -1,5 +1,6 @@
 const { Router } = require('express');
 const { validateTenant } = require('../middlewares/validateTenant');
+const { soloAdmin } = require('../middlewares/verifyAdmin');
 const router = Router();
 router.param('tenant', validateTenant);
 
@@ -10,8 +11,8 @@ const { verifyWsp } = require('../middlewares/verifyWhatsapp');
 
 
 router.get('/wsp/countries', getCountries)
-router.post('/wsp/send_message', [verifyWsp], sendMessages)
-router.post('/wsp/send_files', sendMessages)
+router.post('/wsp/send_message', soloAdmin, [verifyWsp], sendMessages)
+router.post('/wsp/send_files', soloAdmin, sendMessages)
 router.post('/documents/:tenant/wsp/:external_id',
     [verifyLocalToken, verifyDocWsp, verifyWsp],
     sendMessages)
@@ -32,7 +33,7 @@ const storage = multer.diskStorage({
 const upload = multer({ storage: storage });
 const fs = require('fs');
 
-router.post('/wsp/upload', upload.single('file'), function (req, res) {
+router.post('/wsp/upload', soloAdmin, upload.single('file'), function (req, res) {
     console.log(req.file);
 
     const file = req.file;

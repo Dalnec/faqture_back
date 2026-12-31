@@ -1,7 +1,6 @@
 const { Router } = require('express');
-const { soloAdmin } = require('../middlewares/verifyAdmin');
+const { soloAdmin, empresaPropia, tokenLocalOAdmin } = require('../middlewares/verifyAdmin');
 const { validateTenant } = require('../middlewares/validateTenant');
-const { verifyToken } = require("../middlewares/verifyToken");
 const { verifyLocalToken } = require('../middlewares/verifyLocalToken');
 
 const router = Router();
@@ -17,19 +16,19 @@ const { verifyCompanyByTenant } = require('../middlewares/company.middleware');
 router.get('/documents/:tenant/xml/', getXMLByTenant)
 router.get('/documents/:tenant/cdr/', getCDRByTenant)
 // router.get('/documents/:tenant', [verifyToken], getDocuments)
-router.get('/documents/:tenant/:id', [verifyToken], getDocumentById)
-router.get('/documents-filters/:tenant', [verifyToken], getDocumentByFilters)
+router.get('/documents/:tenant/:id', empresaPropia, getDocumentById)
+router.get('/documents-filters/:tenant', empresaPropia, getDocumentByFilters)
 router.post('/documents/:tenant/nullify', verifyLocalToken, nullifyDocument)
 router.post('/documents/:tenant', verifyLocalToken, createDocument)
-router.put('/documents/:tenant/:id', updateDocument)
+router.put('/documents/:tenant/:id', soloAdmin, updateDocument)
 router.put('/documents/:tenant/api/:id', verifyLocalToken, updateApiDocument)
 router.delete('/documents/:tenant/:id', soloAdmin, deleteDocument)
-router.get('/documents-customers/:tenant', getDocumentCustomers)
+router.get('/documents-customers/:tenant', empresaPropia, getDocumentCustomers)
 router.post('/documents/clear/:tenant', soloAdmin, clearDocuments)
-router.put('/documents/nota-credito-format/:tenant/:id', externalIdFormatNotaCredito)
-router.get('/documents/rejected', getRejected)
-router.post('/documents/update/:tenant/json', updateJsonFormat)
-router.post('/documents/:tenant/dispatch/status-ticket', verifyDispatchesStatusTicket)
+router.put('/documents/nota-credito-format/:tenant/:id', tokenLocalOAdmin, externalIdFormatNotaCredito)
+router.get('/documents/rejected', soloAdmin, getRejected)
+router.post('/documents/update/:tenant/json', soloAdmin, updateJsonFormat)
+router.post('/documents/:tenant/dispatch/status-ticket', tokenLocalOAdmin, verifyDispatchesStatusTicket)
 /**
  * @swagger
  * /documents/{tenant}/verify:
@@ -108,16 +107,16 @@ router.post('/documents/:tenant/verify', verifyLocalToken, verifyDocumentBySerie
 router.post('/documents/:tenant/verify-range', verifyLocalToken, verifyDocumentsRangeSunat)
 // Pinche Zendita
 router.get('/api/documents/:tenant', verifyLocalToken, getDocumentByFilters)
-router.get('/api/documents/report/:tenant', getDocumentByFiltersReport)
-router.get('/api/documents/reports/:tenant', reports)
+router.get('/api/documents/report/:tenant', empresaPropia, getDocumentByFiltersReport)
+router.get('/api/documents/reports/:tenant', empresaPropia, reports)
 router.post('/api/documents/:tenant', verifyLocalToken, createApiDocument)
 router.put('/api/documents/:tenant/:id', verifyLocalToken, updateApiDocument)
 
 // router.get('/documents/:tenant/xml/:external_id', getXMLByTenant)
 router.get('/api/documents/:tenant/xml/:external_id', getXMLByTenant2)
 router.get('/downloads/document/xml', getXML)
-router.get('/api/documents/report/accountant/:tenant', [verifyCompanyByTenant], reportDocuments)
-router.get('/api/documents/report/concar/:type/:tenant', [verifyCompanyByTenant], reportConcar)
+router.get('/api/documents/report/accountant/:tenant', empresaPropia, [verifyCompanyByTenant], reportDocuments)
+router.get('/api/documents/report/concar/:type/:tenant', empresaPropia, [verifyCompanyByTenant], reportConcar)
 router.get('/api/documents/reports/contasiscorp/:tenant', [verifyLocalToken], reportContaSisCorp)
 
 module.exports = router;

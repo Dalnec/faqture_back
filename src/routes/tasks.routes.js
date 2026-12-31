@@ -11,20 +11,20 @@ const { getTask, getTasks, createTask, updateTask, deleteTask, startStopTask, cr
 
 const { getZendyChannels } = require('../controllers/zendy.controllers');
 
-router.get('/tasks/status', getTasksStatus);
-router.get('/tasks/:id', getTask)
-router.get('/tasks', getTasks)
-router.post('/tasks', createTask)
-router.put('/tasks/:id', updateTask)
+router.get('/tasks/status', soloAdmin, getTasksStatus);
+router.get('/tasks/:id', soloAdmin, getTask)
+router.get('/tasks', soloAdmin, getTasks)
+router.post('/tasks', soloAdmin, createTask)
+router.put('/tasks/:id', soloAdmin, updateTask)
 router.delete('/tasks/:id', soloAdmin, deleteTask)
-router.post('/tasks/startstop', startStopTask)
-router.post('/tasks/createbk', createBackup)
+router.post('/tasks/startstop', soloAdmin, startStopTask)
+router.post('/tasks/createbk', soloAdmin, createBackup)
 // router.post('/tasks/destroy', destroyTask)
-router.post('/tasks/initialize', initTaskManager);
-router.post('/tasks/send-all', sendallDocumentsCompanies)
-router.post('/tasks/whatsapp-report', triggerWhatsAppReport);
+router.post('/tasks/initialize', soloAdmin, initTaskManager);
+router.post('/tasks/send-all', soloAdmin, sendallDocumentsCompanies)
+router.post('/tasks/whatsapp-report', soloAdmin, triggerWhatsAppReport);
 
 // Rutas Zendy WhatsApp (API Pública Directa)
-router.get('/zendy/channels', getZendyChannels);
+router.get('/zendy/channels', soloAdmin, getZendyChannels);
 
 module.exports = router;

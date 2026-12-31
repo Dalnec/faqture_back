@@ -116,17 +116,14 @@ const saveConfigUpdate = async (req, res) => {
 const getPendingUpdates = async (req, res) => {
   try {
     const { client_id } = req.query;
-    let sql = 'SELECT * FROM config_updates WHERE applied = FALSE';
-    const params = [];
-    let idx = 1;
-
-    if (client_id) {
-      sql += ` AND client_id = $${idx++}`;
-      params.push(client_id);
+    // Contiene el token de emisión: nunca listar los de todos los clientes.
+    if (!client_id) {
+      return res.status(400).json({ error: 'client_id is required' });
     }
-    sql += ' ORDER BY created_at ASC';
-
-    const result = await pool.query(sql, params);
+    const result = await pool.query(
+      'SELECT * FROM config_updates WHERE applied = FALSE AND client_id = $1 ORDER BY created_at ASC',
+      [client_id]
+    );
     res.json({ updates: result.rows });
   } catch (error) {
     res.status(500).json({ error: error.message });
