@@ -1,4 +1,5 @@
 const { Router } = require('express');
+const { soloAdmin } = require('../middlewares/verifyAdmin');
 // const upload = multer();
 
 const router = Router();
@@ -15,7 +16,7 @@ router.get('/tasks/:id', getTask)
 router.get('/tasks', getTasks)
 router.post('/tasks', createTask)
 router.put('/tasks/:id', updateTask)
-router.delete('/tasks/:id', deleteTask)
+router.delete('/tasks/:id', soloAdmin, deleteTask)
 router.post('/tasks/startstop', startStopTask)
 router.post('/tasks/createbk', createBackup)
 // router.post('/tasks/destroy', destroyTask)

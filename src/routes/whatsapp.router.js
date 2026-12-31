@@ -1,5 +1,7 @@
 const { Router } = require('express');
+const { validateTenant } = require('../middlewares/validateTenant');
 const router = Router();
+router.param('tenant', validateTenant);
 
 const { sendMessages, sendFiles, getCountries } = require('../controllers/whatsapp.controller');
 const { verifyDocWsp, verifyNumSerieWsp } = require('../middlewares/verifyDocument');

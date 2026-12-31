@@ -596,11 +596,15 @@ const updateDocument = async (req, res, next) => {
 const deleteDocument = async (req, res, next) => {
     const id = parseInt(req.params.id);
     const tenant = req.params.tenant;
-    await pool.query(`DELETE FROM ${tenant}.document where id_document=$1`, [id]);
-    res.status(200).json({
-        success: true,
-        message: "Deleted!",
-    })
+    try {
+        await pool.query(`DELETE FROM ${tenant}.document where id_document=$1`, [id]);
+        res.status(200).json({
+            success: true,
+            message: "Deleted!",
+        })
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
 };
 
 const clearDocuments = async (req, res, next) => {

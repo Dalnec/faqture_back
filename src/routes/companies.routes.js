@@ -1,5 +1,5 @@
 const { Router } = require('express');
-const { verifyToken } = require("../middlewares/verifyToken");
+const { soloAdmin } = require('../middlewares/verifyAdmin');
 const router = Router();
 
 const { getCompanyId, getCompaniestByFilters, createCompany,
@@ -35,13 +35,13 @@ const { getCompanyId, getCompaniestByFilters, createCompany,
  */
 router.get('/companies/:id', getCompanyId)
 router.get('/companies', getCompaniestByFilters)
-router.post('/companies', createCompany)
-router.put('/companies/:id', updateCompany)
-router.delete('/companies/:id', deleteCompany)
+router.post('/companies', soloAdmin, createCompany)
+router.put('/companies/:id', soloAdmin, updateCompany)
+router.delete('/companies/:id', soloAdmin, deleteCompany)
 router.post('/companies/generateToken', generateToken)
 router.get('/companies-list', getCompaniesList)
-router.post('/companies-excel', leerExcel)
-router.post('/companies/clear/:id', [verifyToken], clearCompanyDocs)
-router.post('/companies/disable-auto-send/all', disableAutoSendCompanies)
+router.post('/companies-excel', soloAdmin, leerExcel)
+router.post('/companies/clear/:id', soloAdmin, clearCompanyDocs)
+router.post('/companies/disable-auto-send/all', soloAdmin, disableAutoSendCompanies)
 
 module.exports = router;

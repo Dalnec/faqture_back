@@ -1,4 +1,5 @@
 const { Router } = require('express');
+const { validateTenant } = require('../middlewares/validateTenant');
 const { soloAdmin } = require('../middlewares/verifyAdmin');
 const { verifyLocalToken } = require('../middlewares/verifyLocalToken');
 const {
@@ -7,6 +8,7 @@ const {
 } = require('../controllers/reconciliation.controllers');
 
 const router = Router();
+router.param('tenant', validateTenant);
 const COMPANY = '/reconciliation/companies/:companyId(\\d{1,9})';
 const RUN = '/reconciliation/runs/:id(\\d{1,9})';
 

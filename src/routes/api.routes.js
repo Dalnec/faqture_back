@@ -1,8 +1,10 @@
 const { Router } = require('express');
+const { validateTenant } = require('../middlewares/validateTenant');
 const { verifyToken } = require("../middlewares/verifyToken");
 const { verifyLocalToken } = require('../middlewares/verifyLocalToken');
 
 const router = Router();
+router.param('tenant', validateTenant);
 
 const { sendDocumentAll, sendDocument, anulateDocument, anulateDocumentAll, verifyExternalIds, verifyMySqlConnection, consultAnulateDocument, consultAnulateDocumentAll, getCustomerData, validateSalesRange, validateSunatSingle, validateProSingle, forceSendProToSunat, validateUnifiedSingle, getCompanyErrorDocuments, repairBadGateways, createCreditNotesForExpired } = require('../controllers/api.controllers');
 

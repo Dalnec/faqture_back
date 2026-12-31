@@ -1,8 +1,11 @@
 const { Router } = require('express');
+const { soloAdmin } = require('../middlewares/verifyAdmin');
+const { validateTenant } = require('../middlewares/validateTenant');
 const { verifyToken } = require("../middlewares/verifyToken");
 const { verifyLocalToken } = require('../middlewares/verifyLocalToken');
 
 const router = Router();
+router.param('tenant', validateTenant);
 
 const { getDocuments, getDocumentById, createDocument, updateDocument, deleteDocument, getDocumentByFilters,
     getDocumentCustomers, getDocumentByFiltersReport, updateApiDocument, clearDocuments, createApiDocument,
@@ -20,9 +23,9 @@ router.post('/documents/:tenant/nullify', verifyLocalToken, nullifyDocument)
 router.post('/documents/:tenant', verifyLocalToken, createDocument)
 router.put('/documents/:tenant/:id', updateDocument)
 router.put('/documents/:tenant/api/:id', verifyLocalToken, updateApiDocument)
-router.delete('/documents/:tenant/:id', [verifyToken], deleteDocument)
+router.delete('/documents/:tenant/:id', soloAdmin, deleteDocument)
 router.get('/documents-customers/:tenant', getDocumentCustomers)
-router.post('/documents/clear/:tenant', [verifyToken], clearDocuments)
+router.post('/documents/clear/:tenant', soloAdmin, clearDocuments)
 router.put('/documents/nota-credito-format/:tenant/:id', externalIdFormatNotaCredito)
 router.get('/documents/rejected', getRejected)
 router.post('/documents/update/:tenant/json', updateJsonFormat)

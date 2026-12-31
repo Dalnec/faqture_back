@@ -4,6 +4,9 @@ const pool = require('../db')
 
 const { encryptPasword } = require('../libs/auth')
 const { createTenantCompany } = require('./tenant.controllers')
+const { isCompanyTenant } = require('../middlewares/validateTenant')
+
+const TENANT_INVALIDO = 'Tenant inválido: use solo letras, números y guion bajo, y no un nombre reservado'
 
 // const getCompaniesList = async (req, res, next) => {
 //     const response = await pool.query('SELECT id_company, company_number, company, tenant FROM company');
@@ -233,6 +236,10 @@ const createCompany = async (req, res, next) => {
         const { company_number, company, url, token, tenant, autosend, zenda_url, zenda_token,
             zenda_state, token_series, external_api, source_type, web_url } = req.body
 
+        if (!isCompanyTenant(tenant)) {
+            return res.status(400).json({ state: 'error', message: TENANT_INVALIDO });
+        }
+
         // const localtoken = encrypt(tenant)
         const localtoken = await encryptPasword(tenant)
         const now = new Date()
@@ -270,6 +277,10 @@ const updateCompany = async (req, res, next) => {
                 delete data[key];
             }
         });
+
+        if ('tenant' in data && !isCompanyTenant(data.tenant)) {
+            return res.status(400).json({ state: 'error', message: TENANT_INVALIDO });
+        }
 
         if (data.cron_enabled === true) {
             data.cron_failure_count = 0;
@@ -385,6 +396,11 @@ const leerExcel = async (req, res, next) => {
     const sheet = workbootSheets[1];
     const dataExcel = xlsx.utils.sheet_to_json(workbook.Sheets[sheet]);
 
+    // Se revisa todo antes de crear nada, para no dejar una importación a medias.
+    if (!dataExcel.every((data) => isCompanyTenant(data.tenant))) {
+        return res.status(400).json({ state: 'error', message: TENANT_INVALIDO });
+    }
+
     dataExcel.forEach(async (data) => {
         const localtoken = await encryptPasword(data.tenant)
         const now = new Date()
@@ -409,20 +425,38 @@ const leerExcel = async (req, res, next) => {
 }
 
 const deleteCompany = async (req, res, next) => {
+    let client;
     try {
         const id = parseInt(req.params.id);
-        const response = await pool.query('SELECT * FROM public.company WHERE id_company = $1', [id]);
-        if (response.rows[0] && /^[a-zA-Z0-9_]+$/.test(response.rows[0].tenant)) {
-            await pool.query('DELETE FROM company where id_company = $1', [id]);
-            await pool.query(`DROP SCHEMA IF EXISTS ${response.rows[0].tenant} CASCADE`);
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const { rows: [company] } = await client.query(
+            'DELETE FROM public.company WHERE id_company = $1 RETURNING id_company, company_number, company, tenant', [id]);
+        if (!company) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ state: 'error', message: 'La empresa no existe' });
         }
+        if (!isCompanyTenant(company.tenant)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ state: 'error', message: TENANT_INVALIDO });
+        }
+        await client.query(`DROP SCHEMA IF EXISTS ${company.tenant} CASCADE`);
+        await client.query('COMMIT');
+
+        await pool.query('INSERT INTO public.system_logs (tenant, level, message, meta) VALUES ($1, $2, $3, $4)',
+            [company.tenant, 'info', `Empresa eliminada por ${req.userName}`, { ...company, id_user: req.userId }])
+            .catch((error) => console.error('No se registró la eliminación de la empresa:', error.message));
+
         res.json({
             state: 'success',
             message: "Company Deleted"
         });
     } catch (error) {
-        res.json({ error: error.message });
-        next();
+        await client?.query('ROLLBACK').catch(() => { });
+        console.error('Error eliminando empresa:', error.message);
+        res.status(500).json({ state: 'error', message: 'No se pudo eliminar la empresa' });
+    } finally {
+        client?.release();
     }
 };
 

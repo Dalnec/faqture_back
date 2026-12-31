@@ -10,7 +10,6 @@ const { errorHandler } = require('./middlewares/errorHandler');
 // Importar rutas
 const routerAuth = require('./routes/auth.routes');
 const routerDocuments = require('./routes/documents.routes');
-const routerTenants = require('./routes/tenants.routes');
 const routerCompanies = require('./routes/companies.routes');
 const routerApi = require('./routes/api.routes');
 const routerTasks = require('./routes/tasks.routes');
@@ -68,7 +67,6 @@ app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocs));
 // Rutas
 app.use(routerAuth);
 app.use(routerDocuments);
-app.use(routerTenants);
 app.use(routerCompanies);
 app.use(routerApi);
 app.use(routerTasks);
