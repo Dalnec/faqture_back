@@ -87,7 +87,7 @@ test('sin sesión responde 401, un usuario normal 403, y nada cambia', { skip },
     const id = await companyId('uno');
     const routes = [
         ['DELETE', `/companies/${id}`], ['POST', `/companies/clear/${id}`], ['POST', '/companies', { tenant: 'tres' }],
-        ['PUT', `/companies/${id}`, { company: 'Otra' }], ['POST', '/companies-excel', { ruta: 'x' }],
+        ['PUT', `/companies/${id}`, { company: 'Otra' }], ['POST', `/companies/${id}/localtoken`], ['POST', '/companies-excel', { ruta: 'x' }],
         ['POST', '/companies/disable-auto-send/all', { autosend: 'true' }],
         ['DELETE', '/documents/uno/1'], ['POST', '/documents/clear/uno'], ['DELETE', '/tasks/1'],
     ];
@@ -159,6 +159,34 @@ test('un token fabricado con el nombre del tenant se avisa y, en modo estricto, 
         assert.equal((await use('local-dos')).status, 200);
     } finally { delete process.env.LOCAL_TOKEN_STRICT; }
     assert.equal((await use('otro')).status, 403);
+});
+
+test('cambiar el token local lo guarda y deja de valer el anterior', { skip }, async () => {
+    const use = async (bearer) => (await call('GET', '/api/documents/dos?page=1&itemsPerPage=5', { bearer })).status;
+    const rotate = () => call('POST', '/companies/2/localtoken/', { token: admin });
+    const legacy = await require('bcryptjs').hash('dos', 4);
+    const first = await rotate();
+    assert.match(first.data.localtoken, /^[0-9a-f]{64}$/);
+    assert.deepEqual([first.data.previous_valid, await use('local-dos'), await use(first.data.localtoken)], [false, 403, 200]);
+
+    // Un token antiguo, derivado del tenant, sigue sirviendo hasta el modo estricto, y se avisa.
+    await pool.query('UPDATE public.company SET localtoken = $1 WHERE id_company = 2', [legacy]);
+    const second = await rotate();
+    assert.deepEqual([second.data.previous_valid, await use(legacy), await use(second.data.localtoken)], [true, 200, 200]);
+    process.env.LOCAL_TOKEN_STRICT = 'true';
+    try {
+        assert.deepEqual([await use(legacy), await use(second.data.localtoken)], [403, 200]);
+        assert.equal((await rotate()).data.previous_valid, false);
+    } finally { delete process.env.LOCAL_TOKEN_STRICT; }
+
+    await new Promise((resolve) => { setTimeout(resolve, 100); });
+    const { rows } = await pool.query('DELETE FROM public.system_logs RETURNING level, message, meta');
+    assert.equal(rows.filter((row) => row.level === 'warn').length, 1);
+    assert.equal(rows.filter((row) => /cambiado por admin/.test(row.message)).length, 3);
+    for (const token of [legacy, first.data.localtoken, second.data.localtoken]) assert.ok(!JSON.stringify(rows).includes(token));
+    assert.equal(await use('local-uno'), 403);
+    assert.equal((await call('POST', '/companies/999/localtoken', { token: admin })).status, 404);
+    assert.equal((await call('POST', '/companies/generateToken', { token: admin })).status, 404);
 });
 
 test('el administrador edita la empresa y elimina comprobantes y tareas', { skip }, async () => {

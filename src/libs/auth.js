@@ -11,6 +11,10 @@ const comparePassword = async (password, receivedPassword) => {
 
 //Checking the crypto module
 const crypto = require('crypto');
+
+// Token local de una empresa. Es aleatorio: el anterior, un bcrypt del tenant, lo podía fabricar cualquiera.
+const newLocalToken = () => crypto.randomBytes(32).toString('hex');
+
 const algorithm = 'aes-256-cbc'; //Using AES encryption
 const key = crypto.randomBytes(32);
 const iv = crypto.randomBytes(16);
@@ -33,4 +37,4 @@ function decrypt(text) {
     return decrypted.toString();
 }
 
-module.exports = { encryptPasword, comparePassword, encrypt, decrypt };
+module.exports = { encryptPasword, comparePassword, newLocalToken, encrypt, decrypt };

@@ -2,7 +2,8 @@ const { setFiltersORCompany, setNewValues } = require('../libs/functions')
 // const { encrypt, decrypt} = require('../libs/auth')
 const pool = require('../db')
 
-const { encryptPasword } = require('../libs/auth')
+const { comparePassword, newLocalToken } = require('../libs/auth')
+const { isStrict } = require('../middlewares/verifyLocalToken')
 const { createTenantCompany } = require('./tenant.controllers')
 const { isCompanyTenant } = require('../middlewares/validateTenant')
 
@@ -250,8 +251,7 @@ const createCompany = async (req, res, next) => {
             return res.status(400).json({ state: 'error', message: TENANT_INVALIDO });
         }
 
-        // const localtoken = encrypt(tenant)
-        const localtoken = await encryptPasword(tenant)
+        const localtoken = newLocalToken()
         const now = new Date()
 
         const response = await pool.query(
@@ -384,17 +384,31 @@ const disableAutoSendCompanies = async (req, res, next) => {
 
 
 
-const generateToken = async (req, res, next) => {
+/**
+ * Cambia el token local de una empresa. Con LOCAL_TOKEN_STRICT=true el anterior deja de servir al instante;
+ * sin ella, uno hecho con el nombre del tenant se sigue aceptando con aviso (ver verifyLocalToken).
+ */
+const rotateLocalToken = async (req, res) => {
     try {
-        const localtoken = await encryptPasword('company')
-        res.json({
-            localtoken
-        })
+        const id = parseInt(req.params.id);
+        const { rows: [company] } = await pool.query('SELECT tenant, localtoken FROM public.company WHERE id_company = $1', [id]);
+        if (!company) {
+            return res.status(404).json({ state: 'error', message: 'La empresa no existe' });
+        }
+        const localtoken = newLocalToken();
+        await pool.query('UPDATE public.company SET localtoken = $1, modified = NOW() WHERE id_company = $2', [localtoken, id]);
+
+        await pool.query('INSERT INTO public.system_logs (tenant, level, message, meta) VALUES ($1, $2, $3, $4)',
+            [company.tenant, 'info', `Token local cambiado por ${req.userName}`, { id_company: id, id_user: req.userId }])
+            .catch((error) => console.error('No se registró el cambio del token local:', error.message));
+
+        const previous_valid = !isStrict() && !!company.localtoken && await comparePassword(company.tenant, company.localtoken);
+        res.json({ state: 'success', localtoken, previous_valid });
     } catch (error) {
-        console.log(error);
-        res.json({ error });
+        console.error('Error cambiando el token local:', error.message);
+        res.status(500).json({ state: 'error', message: 'No se pudo cambiar el token local' });
     }
-}
+};
 
 const xlsx = require('xlsx');
 
@@ -412,7 +426,7 @@ const leerExcel = async (req, res, next) => {
     }
 
     dataExcel.forEach(async (data) => {
-        const localtoken = await encryptPasword(data.tenant)
+        const localtoken = newLocalToken()
         const now = new Date()
 
         const response = await pool.query(
@@ -494,7 +508,7 @@ module.exports = {
     createCompany,
     updateCompany,
     deleteCompany,
-    generateToken,
+    rotateLocalToken,
     getCompaniesList,
     leerExcel,
     clearCompanyDocs,

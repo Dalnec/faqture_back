@@ -4,7 +4,7 @@ const { verifyToken } = require('../middlewares/verifyToken');
 const router = Router();
 
 const { getCompanyId, getCompaniestByFilters, createCompany,
-    updateCompany, deleteCompany, generateToken, getCompaniesList,
+    updateCompany, deleteCompany, rotateLocalToken, getCompaniesList,
     leerExcel, clearCompanyDocs, disableAutoSendCompanies } = require('../controllers/companies.controllers')
 
 /**
@@ -39,7 +39,7 @@ router.get('/companies', soloAdmin, getCompaniestByFilters)
 router.post('/companies', soloAdmin, createCompany)
 router.put('/companies/:id', soloAdmin, updateCompany)
 router.delete('/companies/:id', soloAdmin, deleteCompany)
-router.post('/companies/generateToken', generateToken)
+router.post('/companies/:id/localtoken', soloAdmin, rotateLocalToken)
 router.get('/companies-list', verifyToken, getCompaniesList)
 router.post('/companies-excel', soloAdmin, leerExcel)
 router.post('/companies/clear/:id', soloAdmin, clearCompanyDocs)

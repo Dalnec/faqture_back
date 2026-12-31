@@ -7,11 +7,12 @@ const { comparePassword } = require('../libs/auth');
  * en system_logs qué empresa lo usa, para corregirla antes de activar la variable.
  */
 const isStrict = () => process.env.LOCAL_TOKEN_STRICT === 'true';
-const reported = new Set(); // un aviso por empresa y arranque
+const reported = new Map(); // un aviso por empresa, día y token registrado: al corregirla deja de avisar
 
-const reportUnregistered = (tenant, req) => {
-    if (reported.has(tenant)) return;
-    reported.add(tenant);
+const reportUnregistered = ({ tenant, localtoken }, req) => {
+    const key = `${new Date().toDateString()} ${localtoken}`;
+    if (reported.get(tenant) === key) return;
+    reported.set(tenant, key);
     pool.query('INSERT INTO public.system_logs (tenant, level, message, meta) VALUES ($1, $2, $3, $4)', [
         tenant, 'warn', 'Usa un token local distinto del registrado: dejará de funcionar con LOCAL_TOKEN_STRICT=true',
         { ip: req.ip, forwarded_for: req.headers['x-forwarded-for'], user_agent: req.headers['user-agent'] },
@@ -49,7 +50,7 @@ const verifyLocalToken = async (req, res, next) => {
             if (!forgeable) {
                 return res.status(403).json({ error: 'No valid crendentials' });
             }
-            reportUnregistered(company.rows[0].tenant, req);
+            reportUnregistered(company.rows[0], req);
         }
 
         if (!company.rows[0].state) {
@@ -67,4 +68,4 @@ const verifyLocalToken = async (req, res, next) => {
     }
 }
 
-module.exports = { verifyLocalToken };
+module.exports = { verifyLocalToken, isStrict };
